@@ -1,0 +1,39 @@
+name: P6 Step 144 CPU marking probe preview (read-only)
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/p6-step144-marking-preview.yml'
+      - 'ops/step144_marking_preview.py'
+      - 'ops/step144_marking_probe.py'
+      - 'ops/test_step144_marking_probe.py'
+permissions: {}
+concurrency:
+  group: p6-azure-readonly
+  cancel-in-progress: false
+jobs:
+  audit:
+    if: github.repository_id == '1519147340' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Verify metadata audit fixture tests
+        run: python3 -B -m unittest discover -s ops -p test_step144_marking_probe.py -v
+      - uses: azure/login@a457da9ea143d694b1b9c7c869ebb04ebe844ef5
+        with:
+          client-id: ${{ secrets.P6_AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.P6_AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.P6_AZURE_SUBSCRIPTION_ID }}
+      - name: Compile targeted marker CPU override; no dispatch
+        env:
+          AZURE_CORE_OUTPUT: none
+          SUB: ${{ secrets.P6_AZURE_SUBSCRIPTION_ID }}
+          TENANT: ${{ secrets.P6_AZURE_TENANT_ID }}
+        run: python3 -B ops/step144_marking_preview.py
