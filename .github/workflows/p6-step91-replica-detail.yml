@@ -1,0 +1,244 @@
+name: P6 Step 91 replica termination detail
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/p6-step91-replica-detail.yml'
+permissions: {}
+concurrency:
+  group: p6-azure-readonly
+  cancel-in-progress: false
+jobs:
+  audit:
+    if: github.repository_id == '1519147340' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+    steps:
+      - name: Authenticate read-only
+        uses: azure/login@a457da9ea143d694b1b9c7c869ebb04ebe844ef5
+        with:
+          client-id: ${{ secrets.P6_AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.P6_AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.P6_AZURE_SUBSCRIPTION_ID }}
+      - name: Verify exact fifth GPU execution and bounded sanitized evidence
+        env:
+          AZURE_CORE_OUTPUT: none
+          SUB: ${{ secrets.P6_AZURE_SUBSCRIPTION_ID }}
+          TENANT: ${{ secrets.P6_AZURE_TENANT_ID }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib,json,os,re,subprocess,time,urllib.request,urllib.error
+          from datetime import datetime,timezone,timedelta
+          def need(ok,label):
+              if not ok:raise SystemExit("BLOCKED "+label)
+          def az(args):
+              p=subprocess.run(["az",*args,"--only-show-errors","-o","json"],capture_output=True,text=True,timeout=40)
+              need(p.returncode==0,"Azure read failed")
+              try:return json.loads(p.stdout)
+              except ValueError:raise SystemExit("BLOCKED invalid Azure response")
+          sub=os.environ["SUB"];a=az(["account","show"])
+          need(sub=="693b87c2-606b-4cd5-8ebb-3b8f36a1a9ad" and a.get("id")==sub and a.get("tenantId")==os.environ["TENANT"] and a.get("state")=="Enabled","subscription")
+          root="/subscriptions/"+sub+"/resourceGroups/mkety-shared-prod-rg/providers/Microsoft.App/jobs/"
+          cpu=root+"mkety-ltx-mount-probe";gpu=root+"mkety-ltx-synthetic-a100-v1"
+          env="/subscriptions/"+sub+"/resourceGroups/mkety-ai-gpu-rg/providers/Microsoft.App/managedEnvironments/mkety-ltx-isolated-env"
+          def get(path,api="2026-03-02-preview"):
+              need(path.startswith("/subscriptions/"+sub+"/"),"unexpected scope")
+              return az(["rest","--method","get","--url","https://management.azure.com"+path+"?api-version="+api,"--subscription",sub])
+          def prop(d):return d.get("properties",{})
+          def template(d):return prop(d).get("template",{})
+          def one(d):
+              cs=template(d).get("containers",[]);need(len(cs)==1,"container count");return cs[0]
+          def ph(c):return hashlib.sha256(json.dumps({"command":c.get("command") or [],"args":c.get("args") or []},sort_keys=True,separators=(",",":")).encode()).hexdigest()
+          def history(path):
+              d=get(path+"/executions","2026-01-01");need(not d.get("nextLink"),"history paginated");return d.get("value",[])
+          def name(x):return x.get("name","").rsplit("/",1)[-1]
+          def ts(v):
+              if not isinstance(v,str):return None
+              d=datetime.fromisoformat(v.replace("Z","+00:00"));need(d.utcoffset() is not None,"timestamp timezone");return d.astimezone(timezone.utc)
+          g=get(gpu);c=get(cpu);cfg=prop(g).get("configuration",{});m=cfg.get("manualTriggerConfig",{})
+          image="mketyprodacr.azurecr.io/studio-ltx-runtime@sha256:fd5ca5f14260ba67a754ca662e847c3b3dfef35254a2e64f02f254f649c6d557"
+          expected="68591776740968195f3adeff226720be8b251fb3ab319a06876b16549363355f"
+          need(ph(one(g))==expected and one(g).get("image")==image and cfg.get("replicaRetryLimit")==0 and cfg.get("replicaTimeout")==600 and cfg.get("triggerType")=="Manual" and m.get("parallelism")==1 and m.get("replicaCompletionCount")==1,"fresh GPU configuration drift")
+          r=one(g).get("resources",{});need(r.get("cpu")==24 and r.get("memory")=="220Gi" and r.get("gpu")==1,"GPU resources")
+          need(ph(one(c))=="bd0269d87eb65e7de59840b32c720d5c843b612ee2aa2f2630dde320c44a8815","CPU template drift")
+          ch=history(cpu);need(len(ch)==6 and all(prop(x).get("status")=="Succeeded" for x in ch) and any(name(x)=="mkety-ltx-mount-probe-nv3yuaw" for x in ch),"CPU history drift")
+          old={"mkety-ltx-synthetic-a100-v1-"+s for s in ("28of2l7","bbcng8k","qi91p66","775mdnz")}
+          deadline=time.monotonic()+240
+          while True:
+              rows=history(gpu);need(len(rows) in (4,5) and old<={name(x) for x in rows},"GPU history drift")
+              prior=[x for x in rows if name(x) in old]
+              need(sum(prop(x).get("status")=="Failed" for x in prior)==3 and sum(prop(x).get("status")=="Succeeded" for x in prior)==1,"prior GPU terminal history")
+              new=[x for x in rows if name(x) not in old]
+              if new:
+                  need(len(new)==1 and ph(one(new[0]))==expected and one(new[0]).get("image")==image,"new execution payload mismatch")
+                  n=new[0];status=prop(n).get("status")
+                  if status in {"Succeeded","Failed","Stopped","Canceled","Cancelled"}:break
+              if time.monotonic()>=deadline:raise SystemExit("BLOCKED fifth execution not terminal; results only; never restart")
+              time.sleep(10)
+          execution=name(n);need(re.fullmatch(r"mkety-ltx-synthetic-a100-v1-[a-z0-9]+",execution) is not None,"execution name")
+          st=ts(prop(n).get("startTime"));en=ts(prop(n).get("endTime"))
+          need(st is not None and st>=ts("2026-12-31T10:45:00Z"),"new execution start")
+          if en is not None:need(en>=st,"execution timestamps")
+          print("EXECUTION "+execution+" "+status+" start "+st.isoformat()+" end "+(en.isoformat() if en else "unavailable"),flush=True)
+          if en:print("WALL seconds "+str((en-st).total_seconds())+"; not allocated or billed time",flush=True)
+          print("PASS exact fifth GPU execution; six CPU executions unchanged",flush=True)
+          # Resource-context logs, exact execution metadata, fixed allowlisted classifications only.
+          token=az(["account","get-access-token","--resource","https://api.loganalytics.io","--subscription",sub]).get("accessToken")
+          need(isinstance(token,str) and bool(token),"logs token")
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs):return None
+          opener=urllib.request.build_opener(NoRedirect())
+          url="https://api.loganalytics.azure.com/v1"+env+"/query"
+          window=" | where TimeGenerated between (datetime("+(st-timedelta(minutes=3)).isoformat()+") .. datetime("+((en or st+timedelta(minutes=20))+timedelta(minutes=15)).isoformat()+"))"
+          linked=" | extend Metadata=tostring(pack_all()) | where Metadata matches regex @'(^|[^a-zA-Z0-9-])"+execution+"($|[^a-zA-Z0-9]|-)'"
+          msg=" | extend Message=tostring(column_ifexists('Log',column_ifexists('Log_s','')))"
+          def query(q):
+              req=urllib.request.Request(url,method="POST",headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"},data=json.dumps({"query":q}).encode())
+              try:
+                  with opener.open(req,timeout=45) as resp:
+                      raw=resp.read(2000001);need(len(raw)<=2000000,"logs response size");d=json.loads(raw)
+              except urllib.error.HTTPError as ex:
+                  print("LOG QUERY HTTP "+str(ex.code),flush=True);return None
+              except (OSError,ValueError):return None
+              if d.get("error"):return None
+              t=d.get("tables",[])
+              if len(t)!=1:return None
+              cols=[x.get("name") for x in t[0].get("columns",[])]
+              return [dict(zip(cols,x)) for x in t[0].get("rows",[]) if len(x)==len(cols)]
+          # Use fixed count labels, not full stdout/stderr, arbitrary error messages or paths.
+          rules={
+              "Unix":"Message startswith 'PASS UNIX-ONLY SOCKET PROBE'",
+              "Models":"Message == 'PASS GPU MOUNT /models RO'",
+              "Approval":"Message == 'PASS GPU MOUNT /approval RO'",
+              "Work":"Message == 'PASS GPU MOUNT /work RW'",
+              "Empty":"Message == 'PASS EXACT SYNTHETIC APPROVAL AND EMPTY WORK'",
+              "BF16":"Message == 'PASS GPU BF16 PREFLIGHT'",
+              "Generation":"Message == 'STAGE SYNTHETIC GENERATION'",
+              "Result":"Message startswith 'SYNTHETIC RESULT '",
+              "Complete":"Message == 'PASS SYNTHETIC DIAGNOSTIC COMPLETE'",
+              "ExistingFiles":"Message contains 'Existing work files'",
+              "CUDAInit":"Message contains 'cuInit' or Message contains 'cudaGetDeviceCount'",
+              "OOM":"Message contains 'OutOfMemoryError' or Message contains 'CUDA out of memory'",
+              "Timeout":"Message contains 'TimeoutExpired' or Message contains 'timed out'",
+              "ChildFailed":"Message contains 'CalledProcessError' or Message contains 'subprocess failed'",
+              "Assertion":"Message contains 'AssertionError'",
+              "Traceback":"Message startswith 'Traceback (most recent call last)'"
+          }
+          system={"MountFailure":"Metadata contains 'VolumeMountFailure'","AuthFailure":"Metadata contains 'AzAuthenticatorLib'","Exited":"Metadata contains 'ProcessExited'","ImagePull":"Metadata contains 'Pulled'","GPUActive":"Metadata contains 'GPU environment is active'","Terminated":"Metadata contains 'ReplicaTerminated' or Metadata contains 'JobExecutionCompleted'","Deadline":"Metadata contains 'DeadlineExceeded' or Metadata contains 'ReplicaTimeout'"}
+          console="ContainerAppConsoleLogs"+window+linked+msg
+          syslog="ContainerAppSystemLogs"+window+linked
+          def counts(q,conditions):
+              rows=query(q+" | summarize Linked=count(), "+", ".join(k+"=countif("+v+")" for k,v in conditions.items()))
+              if rows is None or len(rows)!=1:return None
+              d=rows[0]
+              if set(d)!={"Linked",*conditions} or any(type(x) is not int or x<0 for x in d.values()):return None
+              return d
+          cc=counts(console,rules);sc=counts(syslog,system)
+          if cc is not None:print("CONSOLE COUNTS "+json.dumps(cc,sort_keys=True,separators=(",",":")),flush=True)
+          else:print("CONSOLE COUNTS unavailable",flush=True)
+          if sc is not None:print("SYSTEM COUNTS "+json.dumps(sc,sort_keys=True,separators=(",",":")),flush=True)
+          else:print("SYSTEM COUNTS unavailable",flush=True)
+          quota=get(env+"/usages","2025-01-01");q=[x for x in quota.get("value",[]) if "a100" in json.dumps(x.get("name",{})).lower() and "consumption" in json.dumps(x.get("name",{})).lower()]
+          need(not quota.get("nextLink") and len(q)==1,"quota visibility")
+          current=q[0].get("currentValue");limit=q[0].get("limit")
+          need(type(current) in (int,float) and type(limit) in (int,float),"quota shape")
+          print("QUOTA environment A100 usage "+str(current)+" / "+str(limit)+"; not historical bill",flush=True)
+          if status!="Succeeded":
+              need(execution=="mkety-ltx-synthetic-a100-v1-26coree","unexpected fifth execution")
+              # Exact failed execution detail, without printing provider payloads.
+              detail=get(gpu+"/executions/"+execution,"2026-01-01")
+              need(name(detail)==execution and prop(detail).get("status")==status and ph(one(detail))==expected,"exact execution detail mismatch")
+              print("PASS exact failed execution detail matches history",flush=True)
+              # Newer job execution API exposes structured termination reason and
+              # replica container exit codes. Only emit allowlisted classifications.
+              result=subprocess.run(["az","rest","--method","get","--url","https://management.azure.com"+gpu+"/executions/"+execution+"?api-version=2026-07-01","--subscription",sub,"--only-show-errors","-o","json"],capture_output=True,text=True,timeout=40)
+              if result.returncode==0:
+                  latest=json.loads(result.stdout)
+                  need(name(latest)==execution and prop(latest).get("status")==status and ph(one(latest))==expected,"new API execution mismatch")
+                  pp=prop(latest)
+                  known={"BackoffLimitExceeded","DeadlineExceeded","Failed","Error","OOMKilled","Completed","ContainerCannotRun","ImagePullBackOff","ErrImagePull","FailedScheduling","Evicted","NodeLost","FailedMount","VolumeMountFailure","CreateContainerError","CreateContainerConfigError","StartError","Succeeded","Terminated"}
+                  reason=pp.get("reason")
+                  print("DETAIL reason "+(reason if reason in known else "other or unavailable"),flush=True)
+                  replicas=(pp.get("detailedStatus") or {}).get("replicas") or []
+                  need(isinstance(replicas,list) and len(replicas)<=16,"unexpected replica status size")
+                  print("DETAIL replica records "+str(len(replicas)),flush=True)
+                  for replica in replicas:
+                      containers=replica.get("containers") or []
+                      need(isinstance(containers,list) and len(containers)<=16,"unexpected container status size")
+                      for entry in containers:
+                          state=entry.get("status");info=entry.get("additionalInformation");code=entry.get("code")
+                          print("DETAIL container status "+(state if state in known else "other or unavailable")+" exit "+(str(code) if type(code) is int and -1<=code<=255 else "unavailable")+" reason "+(info if info in known else "other or unavailable"),flush=True)
+              else:print("DETAIL newer replica status API unavailable",flush=True)
+              # Broader bounded classification, no arbitrary error message output.
+              extra_console={
+                  "MountStage":"Message == 'STAGE SYNTHETIC MOUNT CHECK'",
+                  "CUDAStage":"Message == 'STAGE CUDA PREFLIGHT'",
+                  "Permission":"Message contains 'PermissionError' or Message contains 'Permission denied'",
+                  "MissingFile":"Message contains 'FileNotFoundError' or Message contains 'No such file or directory'",
+                  "MountMissing":"Message contains 'Missing mount'",
+                  "WrongMountMode":"Message contains 'Wrong mount mode'",
+                  "RuntimeError":"Message contains 'RuntimeError'",
+                  "ImportError":"Message contains 'ImportError' or Message contains 'ModuleNotFoundError'",
+                  "DiskFull":"Message contains 'No space left on device'",
+                  "SignalKilled":"Message contains 'SIGKILL' or Message contains 'Killed'",
+                  "InvalidApproval":"Message contains 'approval' and Message contains 'AssertionError'"
+              }
+              extra_system={
+                  "Created":"Metadata contains 'ContainerCreated' or Metadata contains 'Successfully created container'",
+                  "Started":"Metadata contains 'ContainerStarted' or Metadata contains 'Successfully started container'",
+                  "Exit1":"Metadata contains 'exit code 1' or Metadata contains 'exit code: 1' or Metadata contains 'ExitCode: 1'",
+                  "Exit137":"Metadata contains 'exit code 137' or Metadata contains 'exit code: 137' or Metadata contains 'ExitCode: 137'",
+                  "OOM":"Metadata contains 'OOMKilled' or Metadata contains 'out of memory'",
+                  "ImageFailure":"Metadata contains 'ImagePullBackOff' or Metadata contains 'ErrImagePull'",
+                  "Scheduling":"Metadata contains 'FailedScheduling' or Metadata contains 'Unschedulable'",
+                  "Stop":"Metadata contains 'Stopping' or Metadata contains 'Killing'",
+                  "TerminalFailure":"Metadata contains 'JobExecutionFailed' or Metadata contains 'ExecutionFailed'"
+              }
+              for label,table,conditions in (("console","ContainerAppConsoleLogs",rules|extra_console),("system","ContainerAppSystemLogs",system|extra_system)):
+                  q=table+window+linked+(msg if label=="console" else "")
+                  values=counts(q,conditions)
+                  if values is not None:print("DIAG "+label+" "+json.dumps(values,sort_keys=True,separators=(",",":")),flush=True)
+                  else:print("DIAG "+label+" unavailable",flush=True)
+                  # Show UTC times for selected fixed event classes, not raw logs.
+                  for k in (("MountStage","CUDAStage","BF16","Generation","Traceback","ChildFailed","Timeout","OOM") if label=="console" else ("GPUActive","ImagePull","MountFailure","AuthFailure","Created","Started","Exited","Deadline","Terminated")):
+                      if values is None or not values.get(k):continue
+                      rr=query(q+" | where "+conditions[k]+" | summarize First=min(TimeGenerated), Last=max(TimeGenerated)")
+                      if rr and len(rr)==1:
+                          first=ts(rr[0].get("First"));last=ts(rr[0].get("Last"))
+                          if first and last:print("EVENT "+label+" "+k+" "+first.isoformat()+" .. "+last.isoformat(),flush=True)
+                  if label=="console" and values and values.get("Linked"):
+                      # Only identify traceback line numbers from the known in-memory bootstrap,
+                      # never echo source lines, local paths, or exception text.
+                      frames=query(q+" | where Message contains 'File ' and Message contains 'line ' | project Message | take 30")
+                      if frames:
+                          linenos=set()
+                          for x in frames:
+                              for m in re.finditer(r'File "<string>", line ([0-9]{1,4})',x.get("Message","")):linenos.add(int(m.group(1)))
+                          if linenos:print("DIAG bootstrap traceback line numbers "+",".join(str(x) for x in sorted(linenos)),flush=True)
+              print("HOLD failure diagnosis only; no automatic replay",flush=True)
+              raise SystemExit("BLOCKED fifth GPU execution "+status+"; no replay; diagnose only")
+          required=("Unix","Models","Approval","Work","Empty","BF16","Generation","Result","Complete")
+          need(cc is not None and all(cc[k]==1 for k in required),"successful execution missing unique required console markers")
+          # Parse the exact result message in memory, print only validated digest/fixture metadata.
+          out=query(console+" | where Message startswith 'SYNTHETIC RESULT ' | project Message | take 2")
+          need(out is not None and len(out)==1 and isinstance(out[0].get("Message"),str),"result record unavailable")
+          record=json.loads(out[0]["Message"].split("SYNTHETIC RESULT ",1)[1])
+          need(isinstance(record,dict),"result record")
+          attempt="capability:"+hashlib.sha256(b"mkety-synthetic-a100-20261231-v2").hexdigest()
+          need(record.get("attemptKey")==attempt and record.get("weightsManifestSha256")=="cbca52508b05b95fe99fefa0af51e891c45319b7952acdcd12491490ab7a971a","result attempt or model manifest mismatch")
+          # Never claim the reported hash is an independently rehashed artifact.
+          for key in ("outputSha256","videoSha256","artifactSha256","sha256"):
+              v=record.get(key)
+              if isinstance(v,str) and re.fullmatch(r"[a-f0-9]{64}",v):print("REPORTED "+key+" "+v,flush=True)
+          for key in ("durationSeconds","width","height","bytes","outputBytes","fps"):
+              v=record.get(key)
+              if type(v) in (int,float) and 0<v<10**12:print("REPORTED "+key+" "+str(v),flush=True)
+          print("PASS exact synthetic runtime completion and reported result binding; independent file hash, playback/provenance and exact allocation meter still required",flush=True)
+          need(current==0,"A100 usage not idle")
+          need(sc is not None and sc["MountFailure"]==0 and sc["AuthFailure"]==0,"GPU storage reliability not established")
+          print("PASS execution-linked generation evidence; no new dispatch by verifier",flush=True)
+          PY
