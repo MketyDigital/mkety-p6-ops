@@ -1,0 +1,34 @@
+name: P6 Step 144 marking owner wrapper static validation
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/p6-step144-owner-check.yml'
+      - 'ops/step144_owner_start.py'
+permissions:
+  contents: read
+jobs:
+  static:
+    if: github.repository_id == '1519147340' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Validate reviewed wrapper and pinned source references without Azure
+        run: |
+          python3 -B - <<'PY'
+          import ast, hashlib, pathlib, sys
+          path=pathlib.Path('ops/step144_owner_start.py')
+          source=path.read_bytes()
+          compile(source,str(path),'exec')
+          tree=ast.parse(source)
+          refs=[ast.literal_eval(n.value) for n in tree.body if isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id=='MODULES' for t in n.targets)]
+          assert len(refs)==1 and len(refs[0])==5
+          for name,expected in refs[0]:
+              data=pathlib.Path('ops',name+'.py').read_bytes()
+              assert hashlib.sha1(b'blob '+str(len(data)).encode()+b'\0'+data).hexdigest()==expected
+              compile(data,name,'exec')
+          print('PASS owner wrapper and five pinned module blobs compile; no execution, credentials or Azure calls')
+          PY
