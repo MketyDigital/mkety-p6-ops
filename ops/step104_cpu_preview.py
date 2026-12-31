@@ -126,6 +126,7 @@ def main():
     print("PLAN one-time CPU execution override sha256 "+g.digest(override)+" source bytes "+str(len(src.encode())),flush=True)
     print("HOLD start-only owner authorization required; mount omission provider behavior and actual import compatibility untested; runtime rejects any mounted model/work path",flush=True)
     print("PASS no Azure writes, role grants, compute starts or GPU",flush=True)
+    return override, g.digest({"loader":g.job_spec(p),"loaderHistory":g.execution_spec(rows),"cpu":g.job_spec(c),"gpu":g.job_spec(gpu),"cpuHistory":g.execution_spec(ch),"gpuHistory":g.execution_spec(gh)})
 if __name__=="__main__":
     try:main()
     except (KeyError,ValueError,TypeError,SyntaxError):raise SystemExit("BLOCKED unexpected preview shape") from None
