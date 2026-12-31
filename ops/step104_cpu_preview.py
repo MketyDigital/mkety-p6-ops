@@ -7,7 +7,6 @@ PROBE=g.RG+"/providers/Microsoft.App/jobs/mkety-ltx-marking-loader"
 GPU_SHA="5a3ff17656fe971e608579e5eee26d951caa5b9b3434ace7f1994a3407aa5146"
 CPU_SHA="e5bee9f9a14c64987b64fcd4cdb0d6a176c6ebb8eee05365934c8729eb0b23d9"
 PROBE_SHA="63cd2d6a72e6b0f3214add0a581f6bd3f49925fdd10df1687c1da582d58e85f3"
-FILTER_SHA="20ef6e233dc4a8392124db761de6d420eedfd15c63c3515bd2b703183e5fa53e"
 need=g.require
 def get(path,api=g.API):
     need(path in (PROBE,PROBE+"/executions"),"CPU probe read scope")
@@ -19,10 +18,18 @@ def isolate(gpu):
     hits=[x.value for x in ast.walk(outer) if isinstance(x,ast.Constant) and isinstance(x.value,str) and "def restrict_local():" in x.value]
     need(len(hits)==1,"isolation child")
     f=[x for x in ast.parse(hits[0]).body if isinstance(x,ast.FunctionDef) and x.name=="restrict_local"]
-    need(len(f)==1 and hashlib.sha256(ast.dump(f[0],include_attributes=False).encode()).hexdigest()==FILTER_SHA,"filter identity")
-    names={x.get_name() for x in symtable.symtable(ast.unparse(f[0]),"<filter>","exec").get_children()[0].get_symbols() if x.is_global() and x.is_referenced()}
+    # The entire deployed command/args is already pinned by GPU_SHA.
+    # Python releases differ in ast.dump and ast.unparse formatting; preserve
+    # the exact original filter source bytes rather than reserializing the AST.
+    need(len(f)==1,"unique filter definition")
+    source=ast.get_source_segment(hits[0],f[0])
+    need(isinstance(source,str) and source.startswith("def restrict_local():") and 0<len(source.encode())<16384,"filter source boundary")
+    parsed=ast.parse(source)
+    need(len(parsed.body)==1 and ast.dump(parsed.body[0],include_attributes=False)==ast.dump(f[0],include_attributes=False),"filter extraction equality")
+    names={x.get_name() for x in symtable.symtable(source,"<filter>","exec").get_children()[0].get_symbols() if x.is_global() and x.is_referenced()}
     need(names<=set(dir(builtins))|{"ctypes","errno","os","socket"},"filter dependency boundary")
-    return ast.unparse(f[0])
+    print("FILTER exact original source SHA256 "+hashlib.sha256(source.encode()).hexdigest(),flush=True)
+    return source
 def make_source(gpu):
     src=Path(__file__).with_name("step104_import_probe.py").read_text(encoding="utf-8")
     compile(src,"fixed-probe","exec")
