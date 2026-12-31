@@ -1,0 +1,57 @@
+name: P6 Step 89 EXECUTE one CPU seed (owner approval)
+on:
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: p6-step89-controlled
+  cancel-in-progress: false
+jobs:
+  plan:
+    if: github.repository_id == '1519147340' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Authenticate read-only
+        uses: azure/login@a457da9ea143d694b1b9c7c869ebb04ebe844ef5
+        with:
+          client-id: ${{ secrets.P6_AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.P6_AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.P6_AZURE_SUBSCRIPTION_ID }}
+      - name: Validate and compile exact CPU seed plan
+        env:
+          AZURE_CORE_OUTPUT: none
+          P6_MODE: plan
+          EXPECTED_TENANT: ${{ secrets.P6_AZURE_TENANT_ID }}
+        run: python3 -B ops/step89_cpu.py
+  apply:
+    needs: plan
+    if: github.repository_id == '1519147340' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && github.run_attempt == 1
+    environment: p6-diagnostic-write
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Authenticate approved diagnostic writer
+        uses: azure/login@a457da9ea143d694b1b9c7c869ebb04ebe844ef5
+        with:
+          client-id: ${{ secrets.P6_AZURE_WRITE_CLIENT_ID }}
+          tenant-id: ${{ secrets.P6_AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.P6_AZURE_SUBSCRIPTION_ID }}
+      - name: Apply exactly one fresh CPU seed
+        env:
+          AZURE_CORE_OUTPUT: none
+          P6_MODE: apply
+          P6_CONFIRM: PREPARE-FRESH-CPU
+          EXPECTED_TENANT: ${{ secrets.P6_AZURE_TENANT_ID }}
+        run: python3 -B ops/step89_cpu.py
