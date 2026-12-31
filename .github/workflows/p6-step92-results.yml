@@ -5,13 +5,17 @@ on:
     types: [completed]
     branches: [main]
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/p6-step92-results.yml'
 permissions: {}
 concurrency:
   group: p6-azure-readonly
   cancel-in-progress: false
 jobs:
   audit:
-    if: github.repository_id == '1519147340' && github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || (github.event.workflow_run.head_branch == 'main' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'workflow_dispatch' && github.event.workflow_run.head_repository.id == 1519147340))
+    if: github.repository_id == '1519147340' && github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || github.event_name == 'push' || (github.event.workflow_run.head_branch == 'main' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'workflow_dispatch' && github.event.workflow_run.head_repository.id == 1519147340))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -71,7 +75,7 @@ jobs:
                   if status in ("Succeeded","Failed","Stopped","Canceled","Cancelled"):break
               need(time.monotonic()<deadline,"inspection not terminal; do not replay")
               time.sleep(8)
-          execution=name(n);need(re.fullmatch(r"mkety-ltx-mount-probe-[a-z0-9]+",execution) is not None,"execution name")
+          execution=name(n);need(execution=="mkety-ltx-mount-probe-4tmrgya","exact inspection execution")
           c=get(cpu);cfg=p(c).get("configuration",{});m=cfg.get("manualTriggerConfig",{});r=one(c).get("resources",{})
           need(ph(one(c))==expected and p(c).get("workloadProfileName")=="Consumption" and cfg.get("triggerType")=="Manual" and cfg.get("replicaRetryLimit")==0 and m.get("parallelism")==1 and m.get("replicaCompletionCount")==1 and not cfg.get("secrets") and not cfg.get("registries") and (c.get("identity") or {}).get("type","None")=="None","CPU configuration")
           need(r.get("cpu")==0.5 and r.get("memory")=="1Gi" and not r.get("gpu") and not t(c).get("initContainers"),"CPU resources")
@@ -104,40 +108,35 @@ jobs:
               rows=tables[0].get("rows",[])
               need(len(rows)<=100 and all(len(x)==1 and isinstance(x[0],str) and len(x[0])<=16000 for x in rows),"log bounds")
               return [x[0] for x in rows]
-          messages=None;deadline=time.monotonic()+120
-          while time.monotonic()<deadline:
-              messages=logs()
-              if messages and "PASS READONLY INSPECTION EVIDENCE" in messages:break
-              if status!="Succeeded" and messages:break
-              time.sleep(10)
+          messages=logs()
           print("CONSOLE exact linked rows "+str(len(messages or [])),flush=True)
           need(status=="Succeeded","inspection failed; no retry")
-          need(messages and messages.count("PASS READONLY INSPECTION EVIDENCE")==1,"required exact inspection marker not yet visible; requery only")
-          names={"request.json","result.json","output.mp4","pending.mp4","native.mp4"}
-          inventory={}
-          def inspect(value):
-              if isinstance(value,list):
-                  for x in value:inspect(x)
-              elif isinstance(value,dict):
-                  key=value.get("name",value.get("file",value.get("path")))
-                  if isinstance(key,str) and key in names:
-                      size=value.get("bytes",value.get("size"));h=value.get("sha256");match=value.get("attempt_matches")
-                      need(key not in inventory,"duplicate inventory record")
-                      inventory[key]=(size,h,match)
-                  else:
-                      for k,x in value.items():
-                          if k in names and isinstance(x,dict):inspect({"name":k,**x})
-                          elif isinstance(x,(dict,list)):inspect(x)
-          for message in messages:
-              for i,ch in enumerate(message):
-                  if ch not in "{[":continue
-                  try:value=json.loads(message[i:])
-                  except ValueError:continue
-                  inspect(value);break
-          for key,(size,h,match) in sorted(inventory.items()):
-              if type(size) is int and 0<=size<=10**12 and isinstance(h,str) and re.fullmatch(r"[a-f0-9]{64}",h):
-                  print("FILE "+key+" bytes="+str(size)+" sha256="+h+" attempt_match="+(str(match) if type(match) is bool else "not reported"),flush=True)
-              else:print("FILE "+key+" present; size/hash not validated",flush=True)
-          print("INVENTORY recognized file records "+str(len(inventory))+"; absence from recognized records is not proof of absence",flush=True)
-          print("PASS exact linked read-only inspection marker; output inventory interpretation may require follow-up",flush=True)
+          required=("PASS INSPECT READONLY /work","PASS INSPECT READONLY /approval","PASS ORIGINAL APPROVAL MATCH","PASS SYNTHETIC WORK INSPECTION ONLY")
+          need(messages is not None and all(messages.count(x)==1 for x in required),"exact inspection markers not unique")
+          prefix="SYNTHETIC WORK INVENTORY "
+          rows=[x[len(prefix):] for x in messages if x.startswith(prefix)]
+          need(len(messages)==5 and len(rows)==1,"unexpected console row count or inventory")
+          try:inventory=json.loads(rows[0])
+          except ValueError:raise SystemExit("BLOCKED invalid inspection inventory") from None
+          need(isinstance(inventory,list) and len(inventory)<=100,"inventory bounds")
+          names={"request.json","result.json","output.mp4","pending.mp4","native.mp4","mount-test","gpu-mount-test-v2"}
+          seen=set();known={}
+          for row in inventory:
+              need(isinstance(row,dict) and {"name","kind","bytes","mtime_ns"}<=set(row) and set(row)<={"name","kind","bytes","mtime_ns","sha256","attempt_matches"},"inventory schema")
+              key=row["name"];size=row["bytes"];kind=row["kind"]
+              need(isinstance(key,str) and 0<len(key)<=255 and "/" not in key and key not in (".","..") and key not in seen and kind in ("file","directory","other") and type(size) is int and 0<=size<=10**12 and type(row["mtime_ns"]) is int,"inventory metadata")
+              seen.add(key)
+              if "sha256" in row:need(isinstance(row["sha256"],str) and re.fullmatch(r"[a-f0-9]{64}",row["sha256"]) is not None,"inventory hash")
+              if "attempt_matches" in row:need(type(row["attempt_matches"]) is bool,"attempt binding")
+              if key in names:
+                  known[key]=row
+                  print("FILE "+key+" kind="+kind+" bytes="+str(size)+(" sha256="+row["sha256"] if "sha256" in row else "")+(" attempt_match="+str(row["attempt_matches"]) if "attempt_matches" in row else ""),flush=True)
+          need(list(x["name"] for x in inventory)==sorted(seen),"inventory ordering")
+          unknown=len(inventory)-len(known)
+          print("INVENTORY total "+str(len(inventory))+" known "+str(len(known))+" other "+str(unknown),flush=True)
+          if not inventory:print("RESULT exact fresh top-level work inventory empty",flush=True)
+          elif unknown:print("RESULT unknown entries preserved; no claim that output is absent",flush=True)
+          else:
+              print("RESULT request "+("present" if "request.json" in known else "absent")+" result "+("present" if "result.json" in known else "absent")+" named video artifacts "+str(sum(x in known for x in ("output.mp4","pending.mp4","native.mp4"))),flush=True)
+          print("PASS exact linked read-only inspection, approval and complete top-level inventory; no new compute",flush=True)
           PY
