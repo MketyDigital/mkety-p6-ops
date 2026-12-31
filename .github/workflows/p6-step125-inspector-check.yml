@@ -1,0 +1,19 @@
+name: P6 Step 125 v4 inspector payload static check
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/p6-step125-inspector-check.yml'
+      - 'ops/step125_inspector_preview.py'
+permissions:
+  contents: read
+jobs:
+  check:
+    if: github.repository_id == '1519147340' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: python3 -B ops/step125_inspector_preview.py
