@@ -17,22 +17,56 @@ def inspect_env(source):
     # Dynamic dictionaries or assignments are reported as unresolved.
     binds={}
     for n in tree.body:
-        if isinstance(n,ast.Assign) and len(n.targets)==1 and isinstance(n.targets[0],ast.Name) and isinstance(n.value,ast.Dict):
+        if isinstance(n,ast.Assign) and len(n.targets)==1 and isinstance(n.targets[0],ast.Name):
             binds.setdefault(n.targets[0].id,[]).append(n.value)
-    def resolve(n):
-        if isinstance(n,ast.Name) and len(binds.get(n.id,[]))==1:n=binds[n.id][0]
-        if not isinstance(n,ast.Dict):return None
-        out={}
-        for k,v in zip(n.keys,n.values):
-            if not isinstance(k,ast.Constant) or not isinstance(k.value,str) or k.value in out:return None
-            out[k.value]=v.value if isinstance(v,ast.Constant) and isinstance(v.value,str) else None
-        return out
+    def strings(n):
+        if isinstance(n,(ast.Tuple,ast.List,ast.Set)) and all(isinstance(x,ast.Constant) and isinstance(x.value,str) for x in n.elts):
+            return {x.value for x in n.elts}
+        if isinstance(n,ast.Name) and len(binds.get(n.id,[]))==1:
+            z=binds[n.id][0]
+            if isinstance(z,(ast.Tuple,ast.List,ast.Set)):return strings(z)
+        return None
+    def resolve(n,depth=0):
+        if depth>8:return None
+        if isinstance(n,ast.Name) and len(binds.get(n.id,[]))==1:return resolve(binds[n.id][0],depth+1)
+        if isinstance(n,ast.BinOp) and isinstance(n.op,ast.BitOr):
+            l=resolve(n.left,depth+1);r=resolve(n.right,depth+1)
+            return None if l is None or r is None else l|r
+        if isinstance(n,ast.Dict):
+            out={}
+            for k,v in zip(n.keys,n.values):
+                if k is None:
+                    more=resolve(v,depth+1)
+                    if more is None:return None
+                    out.update(more)
+                elif isinstance(k,ast.Constant) and isinstance(k.value,str):
+                    out[k.value]=v.value if isinstance(v,ast.Constant) and isinstance(v.value,str) else None
+                else:return None
+            return out
+        if isinstance(n,ast.DictComp) and len(n.generators)==1:
+            gen=n.generators[0]
+            # Recognize only positive fixed allowlist over os.environ.items().
+            # Candidate keys may be absent at runtime. Never evaluate values.
+            if not gen.is_async and isinstance(gen.target,ast.Tuple) and len(gen.target.elts)==2 and all(isinstance(x,ast.Name) for x in gen.target.elts):
+                k,v=gen.target.elts
+                it=gen.iter
+                if isinstance(n.key,ast.Name) and n.key.id==k.id and isinstance(n.value,ast.Name) and n.value.id==v.id and isinstance(it,ast.Call) and label(it.func)=="os.environ.items" and not it.args and not it.keywords and len(gen.ifs)==1:
+                    cond=gen.ifs[0]
+                    if isinstance(cond,ast.Compare) and isinstance(cond.left,ast.Name) and cond.left.id==k.id and len(cond.ops)==1 and isinstance(cond.ops[0],ast.In):
+                        keys=strings(cond.comparators[0])
+                        if keys is not None:return {k:None for k in keys}
+        return None
     launches=[]
     for n in ast.walk(tree):
         if not isinstance(n,ast.Call):continue
         call=label(n.func)
         if call in ("os.execve","os.execvpe"):
             env=resolve(n.args[2]) if len(n.args)>=3 else None
+            if env is None and len(n.args)>=3:
+                target=n.args[2]
+                if isinstance(target,ast.Name) and len(binds.get(target.id,[]))==1:target=binds[target.id][0]
+                types={type(x).__name__ for x in ast.walk(target)}
+                print("ENV launch expression node types "+",".join(sorted(types)),flush=True)
             launches.append((call,n.lineno,env))
         elif call in ("subprocess.run","subprocess.Popen","subprocess.check_call","subprocess.check_output"):
             env=[k.value for k in n.keywords if k.arg=="env"]
@@ -48,7 +82,7 @@ def show(where,source):
     launches,mutations=inspect_env(source)
     print("ENV "+where+" explicit environment mutation sites "+str(mutations),flush=True)
     for call,line,env in launches:
-        print("ENV "+where+" "+call+" line "+str(line)+" literal environment "+("resolved" if env is not None else "not resolved or inherited"),flush=True)
+        print("ENV "+where+" "+call+" line "+str(line)+" static environment projection "+("resolved" if env is not None else "not resolved or inherited"),flush=True)
         if env is not None:
             print("ENV "+where+" allowlisted keys "+(",".join(sorted(set(env)&SAFE)) or "none")+" other key count "+str(len(set(env)-SAFE)),flush=True)
     return [env for _,_,env in launches if env is not None]
@@ -71,11 +105,11 @@ def main():
     gc=show("GPU child",child(gs));cc=show("CPU child",child(cs))
     if len(gp)==len(cp)==1:
         left,right=gp[0],cp[0]
-        print("ENV compare fixed parent launch maps; dynamic values marked unresolved",flush=True)
+        print("ENV compare static parent launch maps; allowlisted inherited keys may be absent; dynamic values unresolved",flush=True)
         for k in sorted((set(left)|set(right))&SAFE):
             state="CPU-only" if k not in left else "GPU-only" if k not in right else "dynamic" if left[k] is None or right[k] is None else "same" if left[k]==right[k] else "different"
             print("COMPARE "+k+" "+state,flush=True)
-    else:print("HOLD parent literal maps not uniquely resolved",flush=True)
+    else:print("HOLD parent static maps not uniquely resolved",flush=True)
     print("PASS exact successful CPU and failed GPU launch sources compared statically; no payload execution or environment values published",flush=True)
     print("HOLD CPU imports do not reproduce CUDA/model initialization, generation CLI execution or dynamic dependency selection",flush=True)
 if __name__=="__main__":
