@@ -110,23 +110,41 @@ jobs:
           # Resource-context access may filter rows; absence is not proof of success.
           init="PASS FRESH SYNTHETIC NAMESPACE CREATED"
           main="PASS SYNTHETIC APPROVAL READONLY AND EMPTY SCOPED WORK mkety-synthetic-a100-20261231-v2"
-          query="union isfuzzy=true ContainerAppConsoleLogs, ContainerAppConsoleLogs_CL | where TimeGenerated between (datetime("+ (st-timedelta(seconds=30)).isoformat()+") .. datetime("+ (en+timedelta(minutes=5)).isoformat()+")) | extend Entry=tostring(pack_all()) | where Entry matches regex @'(^|[^a-zA-Z0-9-])"+execution+"([^a-zA-Z0-9-]|$)' | extend Message=tostring(column_ifexists('Log',column_ifexists('Log_s',''))) | summarize Init=countif(Message == '"+init+"'), Main=countif(Message == '"+main+"')"
+          import urllib.request,urllib.error
           env="/subscriptions/"+sub+"/resourceGroups/mkety-ai-gpu-rg/providers/Microsoft.App/managedEnvironments/mkety-ltx-isolated-env"
+          token=read(["account","get-access-token","--resource","https://api.loganalytics.io","--subscription",sub],"logs access token").get("accessToken")
+          require(isinstance(token,str) and bool(token),"logs token unavailable")
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs):return None
+          opener=urllib.request.build_opener(NoRedirect())
           observed=False
-          for scope in (root+cpu,env):
-              p=subprocess.run(["az","rest","--method","post","--url","https://api.loganalytics.azure.com/v1"+scope+"/query","--resource","https://api.loganalytics.io","--headers","Content-Type=application/json","--body",json.dumps({"query":query}),"--only-show-errors","-o","json"],capture_output=True,text=True,timeout=40)
-              if p.returncode:continue
+          for table in ("ContainerAppConsoleLogs","ContainerAppConsoleLogs_CL"):
+              query=(table+" | where TimeGenerated between (datetime("+(st-timedelta(seconds=30)).isoformat()+") .. datetime("+(en+timedelta(minutes=5)).isoformat()+"))"
+                  +" | extend Job=tostring(column_ifexists('JobName',column_ifexists('JobName_s',column_ifexists('ContainerJobName_s','')))), Replica=tostring(column_ifexists('ContainerGroupName',column_ifexists('ContainerGroupName_s',''))), Message=tostring(column_ifexists('Log',column_ifexists('Log_s','')))"
+                  +" | where Job == '"+execution+"' or Replica == '"+execution+"' or Replica startswith '"+execution+"-'"
+                  +" | summarize Linked=count(), Init=countif(Message == '"+init+"'), Main=countif(Message == '"+main+"')")
+              req=urllib.request.Request("https://api.loganalytics.azure.com/v1"+env+"/query",method="POST",headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"},data=json.dumps({"query":query}).encode())
               try:
-                  data=json.loads(p.stdout)
-                  if data.get("error"):continue
-                  tables=data.get("tables",[])
-                  if len(tables)!=1:continue
-                  tb=tables[0]
-                  if [x.get("name") for x in tb.get("columns",[])]!=["Init","Main"] or len(tb.get("rows",[]))!=1:continue
-                  if tb["rows"][0]==[1,1]:
-                      print("PASS linked fresh namespace creation and exact read-only approval/empty work console markers",flush=True)
-                      observed=True;break
-              except (ValueError,KeyError,TypeError):continue
+                  with opener.open(req,timeout=40) as resp:
+                      raw=resp.read(1000001)
+                      require(len(raw)<=1000000,"unexpected logs response size")
+                      data=json.loads(raw)
+              except urllib.error.HTTPError as exc:
+                  print("LOG QUERY "+table+" HTTP "+str(exc.code),flush=True);continue
+              except (OSError,ValueError):
+                  print("LOG QUERY "+table+" unavailable",flush=True);continue
+              if data.get("error"):
+                  print("LOG QUERY "+table+" incomplete",flush=True);continue
+              tables=data.get("tables",[])
+              if len(tables)!=1:continue
+              tb=tables[0]
+              if [x.get("name") for x in tb.get("columns",[])]!=["Linked","Init","Main"] or len(tb.get("rows",[]))!=1:continue
+              row=tb["rows"][0]
+              if len(row)!=3 or any(type(x) is not int or x<0 for x in row):continue
+              print("LOG COUNTS "+table+" linked="+str(row[0])+" init="+str(row[1])+" main="+str(row[2]),flush=True)
+              if row[1:]==[1,1]:
+                  print("PASS linked fresh namespace creation and exact read-only approval/empty work console markers",flush=True)
+                  observed=True;break
           if not observed:raise SystemExit("BLOCKED linked console evidence unavailable or not unique; do not repeat CPU execution")
           print("PASS Step 89 fresh CPU seed evidence; no GPU dispatch",flush=True)
           PY
