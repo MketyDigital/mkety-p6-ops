@@ -314,6 +314,20 @@ def inspect_contract(found):
             builder=bf.get(call_name(ret[0].value.func))
             need(builder is not None and builder.lineno==91 and builder.end_lineno==96,"fixture builder identity")
             local=dict(bg);local[reader[0].targets[0].id]=approval.copy()
+            # The only unresolved builder field in the preceding audit was
+            # its named manifest digest. Supply the independently verified
+            # approval digest as a projection hypothesis, then require the
+            # entire historical serialized request to match its observed hash.
+            # This does not establish how the live module computed that name.
+            returns=[x.value for x in builder.body if isinstance(x,ast.Return) and isinstance(x.value,ast.Dict)]
+            need(len(returns)==1,"fixed fixture return")
+            manifest=[v for k,v in zip(returns[0].keys,returns[0].values) if isinstance(k,ast.Constant) and k.value=="weightsManifestSha256"]
+            need(len(manifest)==1 and isinstance(manifest[0],ast.Name),"fixture manifest expression")
+            manifest_name=manifest[0].id
+            if manifest_name not in bg:
+                bg[manifest_name]=approval["inventorySha256"]
+                local[manifest_name]=approval["inventorySha256"]
+                print("CONTRACT projection uses independent approved manifest digest; runtime derivation not evaluated",flush=True)
             try:request=val(ret[0].value,local)
             except (Unresolved,KeyError,TypeError,IndexError):
                 # Diagnose exact field-expression shapes, never their private
@@ -387,6 +401,11 @@ def inspect_contract(found):
     need(abs(frames*1000/24-duration)<=50,"temporal grid mismatch")
     print("PASS fixed request fields, model/attempt binding, temporal grid and execution bound; static checks only",flush=True)
     print("CONTRACT fixture duration ms "+str(duration)+" frames "+str(frames)+" runner limit seconds "+str(limit)+" resolution "+str(request.get("resolution","legacy")),flush=True)
+    prospective_scope="mkety-synthetic-a100-20261231-v3"
+    prospective=dict(request);prospective["attemptKey"]="capability:"+hashlib.sha256(prospective_scope.encode()).hexdigest()
+    prospective_raw=json.dumps(prospective,**opts).encode("utf-8")
+    need(len(prospective_raw)==len(raw) and prospective["attemptKey"]!=request["attemptKey"],"prospective fixed request")
+    print("CONTRACT proposed fresh fixture SHA256 "+hashlib.sha256(prospective_raw).hexdigest()+"; no namespace created or execution authorized",flush=True)
 
 def main():
     a=az(["account","show"])
@@ -437,6 +456,8 @@ def main():
     inspect_contract(found)
     from step95_integration import inspect_integration
     inspect_integration(found)
+    from step96_attachment import inspect_attachment
+    inspect_attachment(found)
     print("PASS bounded pinned-image static source analysis; no image execution, GPU, raw source or permission changes",flush=True)
 if __name__=="__main__":
     try:main()
