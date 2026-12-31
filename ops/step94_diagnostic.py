@@ -10,6 +10,9 @@ import signal
 import subprocess
 import json
 import stat
+import hashlib
+import re
+from contextlib import contextmanager
 import time
 
 TAIL_LIMIT = 8192
@@ -28,7 +31,7 @@ CLASSES = {
     "runtime": (b"runtimeerror",),
 }
 STAGES = frozenset(("request-validation","cache-validation","source-validation",
-                    "cuda-preflight","inference","encode","output-validation","result-persist"))
+                    "cuda-preflight","inference","native-validation","encode","output-validation","result-persist"))
 class DiagnosticFailure(Exception):
     """Only fixed category, no child output or command."""
 def require(ok,reason):
@@ -147,9 +150,23 @@ class SyntheticJournal:
     A supplied directory FD pins the exact namespace; neither this class nor
     the tests establish that a live mount is authorized or durable.
     """
-    def __init__(self,work_fd):
+    def __init__(self,work_fd,*,request_sha256=None):
         require(type(work_fd) is int and stat.S_ISDIR(os.fstat(work_fd).st_mode),"invalid-work-dir")
-        require(not os.listdir(work_fd),"nonempty-work-dir")
+        if request_sha256 is None:
+            require(not os.listdir(work_fd),"nonempty-work-dir")
+        else:
+            # Only the fixed synthetic request may precede journal creation.
+            # The caller must supply its independently established exact hash.
+            require(isinstance(request_sha256,str) and re.fullmatch(r"[a-f0-9]{64}",request_sha256) is not None,"invalid-request-hash")
+            require(os.listdir(work_fd)==["request.json"],"unexpected-work-inventory")
+            fd=os.open("request.json",os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC,dir_fd=work_fd)
+            with os.fdopen(fd,"rb") as stream:
+                before=os.fstat(stream.fileno())
+                require(stat.S_ISREG(before.st_mode) and before.st_nlink==1 and 0<before.st_size<=24000,"invalid-request-file")
+                raw=stream.read(24001)
+                after=os.fstat(stream.fileno())
+                require(len(raw)==before.st_size and before.st_size==after.st_size and before.st_mtime_ns==after.st_mtime_ns and before.st_ctime_ns==after.st_ctime_ns,"request-drift")
+                require(hashlib.sha256(raw).hexdigest()==request_sha256,"request-hash-mismatch")
         self.fd=os.open(JOURNAL_NAME,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_CLOEXEC,0o600,dir_fd=work_fd)
         self.count=0;self.size=0;self.active=None;self.seen=set();self.failed=False
         try:
@@ -185,3 +202,52 @@ class SyntheticJournal:
         else:
             self.active=None
             if record["outcome"]!="succeeded":self.failed=True
+
+
+class StageTracker:
+    """Bridge exact runner stage regions to fixed metadata-only reports.
+
+    No original stage exceptions are suppressed. The trusted caller must
+    sanitize any outer exception handling. No customer requests are accepted
+    by a future integration; this class alone does not enforce that boundary.
+    """
+    def __init__(self,report):
+        self.report=report
+        self.active=None
+        self.child=None
+        self.child_started=False
+    @contextmanager
+    def stage(self,name):
+        require(name in STAGES and self.active is None,"stage-overlap")
+        started=time.monotonic()
+        self.report({"stage":name,"event":"start"})
+        self.active=name;self.child=None;self.child_started=False
+        outcome="failed"
+        try:
+            yield
+            if name in ("inference","encode"):
+                require(self.child and self.child["outcome"]=="succeeded","missing-successful-subprocess")
+            outcome="succeeded"
+        except BaseException:
+            if self.child and self.child["outcome"]!="succeeded":outcome=self.child["outcome"]
+            raise
+        finally:
+            c=self.child
+            record={"stage":name,"event":"terminal","outcome":outcome,
+                    "exit":c["exit"] if c else None,
+                    "elapsedMs":max(0,round((time.monotonic()-started)*1000)),
+                    "classifications":c["classifications"] if c else [],
+                    "retainedBytes":c["retainedBytes"] if c else 0}
+            self.active=None;self.child=None;self.child_started=False
+            self.report(record)
+    def run(self,args,seconds):
+        name=self.active
+        require(name in ("inference","encode") and not self.child_started,"unexpected-or-duplicate-subprocess")
+        self.child_started=True
+        def capture(record):
+            validate_record(record)
+            require(record["stage"]==name,"subprocess-stage-drift")
+            if record["event"]=="terminal":
+                require(self.child is None,"duplicate-subprocess-terminal")
+                self.child=record
+        run_bounded(args,seconds,name,capture)
