@@ -199,37 +199,108 @@ def inspect_contract(found):
         return result
     bg=literal_globals(bt);rg=literal_globals(rt)
     class Unresolved(Exception):pass
+    # A tiny AST evaluator, not eval/exec/import of the image. All filesystem
+    # and function behavior below is simulated for the known synthetic fixture.
+    # Refuse control flow, arbitrary attribute access and external calls.
+    from pathlib import PurePosixPath
+    virtual_approval=PurePosixPath("/approval/benchmark.json")
+    approval_text=json.dumps(approval,separators=(",",":"))
+    virtual_paths={"approval":PurePosixPath("/approval"),"work":PurePosixPath("/work"),"models":PurePosixPath("/models")}
     def val(node,values,depth=0):
-        if depth>20:raise Unresolved()
+        if depth>24:raise Unresolved()
         def v(x):return val(x,values,depth+1)
         if isinstance(node,ast.Constant) and isinstance(node.value,(str,int,float,bool,type(None))):return node.value
         if isinstance(node,ast.Name) and node.id in values:return values[node.id]
+        if isinstance(node,ast.Name) and node.id in virtual_paths:return virtual_paths[node.id]
         if isinstance(node,ast.Attribute) and isinstance(node.value,ast.Name) and node.attr in rg and node.value.id in ("runner","r"):return rg[node.attr]
-        if isinstance(node,ast.Dict) and all(k is not None for k in node.keys):return {v(k):v(x) for k,x in zip(node.keys,node.values)}
-        if isinstance(node,(ast.Tuple,ast.List)):return tuple(v(x) for x in node.elts) if isinstance(node,ast.Tuple) else [v(x) for x in node.elts]
+        if isinstance(node,ast.Dict):
+            result={}
+            for k,x in zip(node.keys,node.values):
+                if k is None:
+                    a=v(x)
+                    if not isinstance(a,dict):raise Unresolved()
+                    result.update(a)
+                else:result[v(k)]=v(x)
+            if len(result)>32:raise Unresolved()
+            return result
+        if isinstance(node,(ast.Tuple,ast.List)):
+            if len(node.elts)>64:raise Unresolved()
+            return tuple(v(x) for x in node.elts) if isinstance(node,ast.Tuple) else [v(x) for x in node.elts]
         if isinstance(node,ast.Subscript):
             a=v(node.value);k=v(node.slice)
             if isinstance(a,(dict,list,tuple,str)) and isinstance(k,(str,int)):return a[k]
-        if isinstance(node,ast.BinOp) and isinstance(node.op,ast.Add):
+        if isinstance(node,ast.BinOp):
             a,b=v(node.left),v(node.right)
-            if isinstance(a,str) and isinstance(b,str) and len(a)+len(b)<=16000:return a+b
+            if isinstance(node.op,ast.Add) and isinstance(a,str) and isinstance(b,str) and len(a)+len(b)<=16000:return a+b
+            if isinstance(node.op,ast.Div) and isinstance(a,PurePosixPath) and isinstance(b,str):return a/b
+        if isinstance(node,ast.Call):
+            if any(x.arg is None for x in node.keywords) or any(isinstance(x,ast.Starred) for x in node.args):raise Unresolved()
+            n=call_name(node.func);args=[v(x) for x in node.args];kw={x.arg:v(x.value) for x in node.keywords}
+            if n=="Path" and len(args)==1 and not kw and isinstance(args[0],str) and args[0] in ("/approval","/approval/benchmark.json","/work","/models"):return PurePosixPath(args[0])
+            if n=="json.loads" and args==[approval_text] and not kw:return approval.copy()
+            if n in ("json_file","read_json","load_json") and args and args[0]==virtual_approval:return approval.copy()
+            if isinstance(node.func,ast.Attribute):
+                a=v(node.func.value)
+                if a==virtual_approval and node.func.attr=="read_text" and not args and set(kw)<={"encoding"}:return approval_text
+                if isinstance(a,dict) and node.func.attr=="get" and 1<=len(args)<=2 and not kw:return a.get(*args)
+            if n=="dict" and len(args)<=1 and (not args or isinstance(args[0],dict)):return dict(*args,**kw)
+            if n in bf:
+                fn=bf[n]
+                # Interpret only straight-line pure helpers with local assignments
+                # and a return. Never run checks, imports, writes or other statements.
+                if not fn.body or len(fn.body)>20:raise Unresolved()
+                try:bound=signature(fn).bind(*args,**kw)
+                except TypeError:raise Unresolved()
+                local=dict(bg)|dict(bound.arguments)
+                for stmt in fn.body:
+                    if isinstance(stmt,ast.Expr) and isinstance(stmt.value,ast.Constant) and isinstance(stmt.value.value,str):continue
+                    if isinstance(stmt,ast.Assign) and len(stmt.targets)==1 and isinstance(stmt.targets[0],ast.Name):local[stmt.targets[0].id]=val(stmt.value,local,depth+1);continue
+                    if isinstance(stmt,ast.Return):return val(stmt.value,local,depth+1)
+                    raise Unresolved()
         raise Unresolved()
-    # Bind only assignments explicitly reading the fixed benchmark approval or
-    # building literal values. No function calls or source execution.
+    # Resolve literal globals, including explicit Path constants, without import.
+    for node in bt.body:
+        if isinstance(node,ast.Assign) and len(node.targets)==1 and isinstance(node.targets[0],ast.Name):
+            try:bg[node.targets[0].id]=val(node.value,bg)
+            except (Unresolved,KeyError,TypeError,IndexError):pass
     vals=dict(bg)
     assignments=sorted((x for x in ast.walk(synth) if isinstance(x,(ast.Assign,ast.AnnAssign)) and x.lineno<dumps[0].lineno),key=lambda x:x.lineno)
     for x in assignments:
         names=x.targets if isinstance(x,ast.Assign) else [x.target]
         if x.value is None:continue
         try:
-            if isinstance(x.value,ast.Call) and any(isinstance(k,ast.Constant) and k.value=="benchmark.json" for k in ast.walk(x.value)):value=approval
+            # Only the known fixed approval file is simulated.
+            if isinstance(x.value,ast.Call) and any(isinstance(k,ast.Constant) and k.value in ("benchmark.json","/approval/benchmark.json") for k in ast.walk(x.value)):value=approval.copy()
             else:value=val(x.value,vals)
         except (Unresolved,KeyError,TypeError,IndexError):continue
         for n in names:
             if isinstance(n,ast.Name):vals[n.id]=value
+    # Resolve helper dependencies and direct vs transitive hashing.
+    if callback_name in bf:
+        visited=set();edges=0;hashes=0;io_calls=0;unknown=0
+        queue=[callback_name]
+        while queue:
+            n=queue.pop()
+            if n in visited:continue
+            visited.add(n);need(len(visited)<=32,"cache dependency bound")
+            f=bf[n]
+            for x in ast.walk(f):
+                if not isinstance(x,ast.Call):continue
+                cn=call_name(x.func);last=cn.rsplit(".",1)[-1]
+                if cn in bf:queue.append(cn);edges+=1
+                if last in ("digest","sha256","file_digest"):hashes+=1
+                if last in ("open","read_bytes","read_text","stat","lstat","is_file","is_symlink","resolve"):io_calls+=1
+                if not cn:unknown+=1
+        print("CACHE reachable local functions "+str(len(visited))+" helper calls "+str(edges)+" hash-like calls "+str(hashes)+" filesystem metadata/read calls "+str(io_calls)+" unresolved callable expressions "+str(unknown),flush=True)
+        print("CACHE static counts do not prove file contents immutable or actual load latency",flush=True)
     try:
         request=val(dumps[0].args[0],vals)
     except (Unresolved,KeyError,TypeError,IndexError):
+        expr=dumps[0].args[0]
+        print("CONTRACT request expression AST "+type(expr).__name__,flush=True)
+        # Structural diagnostics only; no literal text, identifiers, or source.
+        for x in assignments:
+            print("CONTRACT pre-request assignment line "+str(x.lineno)+" expression "+type(x.value).__name__+" resolved "+str(all(isinstance(n,ast.Name) and n.id in vals for n in (x.targets if isinstance(x,ast.Assign) else [x.target]))),flush=True)
         print("CONTRACT fixed request expression not statically resolved; no request reconstruction claim",flush=True);return
     need(isinstance(request,dict),"fixed request object")
     fieldnames={"model","codeRevision","weightsManifestSha256","attemptKey","mode","prompt","durationMs","aspectRatio","maxExecutionSeconds","source","resolution"}
