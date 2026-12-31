@@ -490,6 +490,39 @@ def main():
     print("COMMAND marker predicate AST "+",".join(sorted({type(n).__name__ for n in ast.walk(test)})),flush=True)
     print("COMMAND marker predicate public identifiers "+",".join(sorted(names&permitted))+" other count "+str(len(names-permitted)),flush=True)
     print("COMMAND marker predicate public keys "+",".join(sorted(literals&permitted))+" other count "+str(len(literals-permitted)),flush=True)
+    none_test=isinstance(test,ast.Compare) and isinstance(test.left,ast.Name) and test.left.id=="marker_root" and len(test.ops)==1 and isinstance(test.ops[0],ast.IsNot) and len(test.comparators)==1 and isinstance(test.comparators[0],ast.Constant) and test.comparators[0].value is None
+    print("COMMAND marker predicate is marker_root not None "+str(none_test),flush=True)
+    # Trace the exact marker root variable to the call into command().
+    # Keep only fixed public identifiers and structural line references.
+    public={"marker_root","marker_root_path","marking_root","weights","models","request","mode","source","output","cache_loader","weights_loader","load_weights","execute","command","validate_cache","validate_weights","inventory","get","str","Path","is_dir","exists","None"}
+    def shape(n):
+        if isinstance(n,ast.Name):return n.id if n.id in public else "other-name"
+        if isinstance(n,ast.Constant):
+            if n.value is None:return "None"
+            if isinstance(n.value,str):return n.value if n.value in public else "other-string"
+            return "other-literal"
+        if isinstance(n,ast.Attribute):return shape(n.value)+"."+(n.attr if n.attr in public else "other-attribute")
+        if isinstance(n,ast.Subscript):return shape(n.value)+"["+shape(n.slice)+"]"
+        if isinstance(n,ast.Call):return shape(n.func)+"("+",".join(shape(x) for x in n.args)+")"
+        if isinstance(n,ast.BinOp) and isinstance(n.op,ast.Div):return shape(n.left)+"/"+shape(n.right)
+        if isinstance(n,ast.IfExp):return "conditional("+shape(n.body)+","+shape(n.orelse)+")"
+        return type(n).__name__
+    for label,src in (("runner",found["opt/mkety-ltx/runner.py"]),("benchmark",found["opt/mkety-ltx/benchmark_runtime.py"])):
+        tt=ast.parse(src)
+        for fun in (n for n in tt.body if isinstance(n,ast.FunctionDef)):
+            params=fun.args.posonlyargs+fun.args.args
+            for idx,arg in enumerate(params):
+                if arg.arg=="marker_root":
+                    defaults=[None]*(len(params)-len(fun.args.defaults))+fun.args.defaults
+                    print("COMMAND marker parameter "+label+" line "+str(fun.lineno)+" index "+str(idx)+" default "+(shape(defaults[idx]) if defaults[idx] is not None else "required"),flush=True)
+            for n in ast.walk(fun):
+                if isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id=="marker_root" for t in n.targets):
+                    print("COMMAND marker assignment "+label+" line "+str(n.lineno)+" shape "+shape(n.value),flush=True)
+                if isinstance(n,ast.AnnAssign) and isinstance(n.target,ast.Name) and n.target.id=="marker_root":
+                    print("COMMAND marker assignment "+label+" line "+str(n.lineno)+" shape "+shape(n.value),flush=True)
+                if isinstance(n,ast.Call) and isinstance(n.func,ast.Name) and n.func.id=="command":
+                    print("COMMAND caller "+label+" line "+str(n.lineno)+" argument shapes "+",".join(shape(x) for x in n.args)+" marker keyword "+",".join(shape(x.value) for x in n.keywords if x.arg=="marker_root"),flush=True)
+    print("HOLD marker binding traced statically; no model file contents or observed branch execution",flush=True)
     # Trace only literal occurrences of this same field in the two pinned
     # modules, not any paths or model-file contents.
     for key in sorted(literals&permitted):
