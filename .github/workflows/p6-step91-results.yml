@@ -13,7 +13,7 @@ jobs:
   audit:
     if: github.repository_id == '1519147340' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 10
     permissions:
       id-token: write
     steps:
@@ -147,7 +147,60 @@ jobs:
           current=q[0].get("currentValue");limit=q[0].get("limit")
           need(type(current) in (int,float) and type(limit) in (int,float),"quota shape")
           print("QUOTA environment A100 usage "+str(current)+" / "+str(limit)+"; not historical bill",flush=True)
-          if status!="Succeeded":raise SystemExit("BLOCKED fifth GPU execution "+status+"; no replay; diagnose only")
+          if status!="Succeeded":
+              need(execution=="mkety-ltx-synthetic-a100-v1-26coree","unexpected fifth execution")
+              # Exact failed execution detail, without printing provider payloads.
+              detail=get(gpu+"/executions/"+execution,"2026-01-01")
+              need(name(detail)==execution and prop(detail).get("status")==status and ph(one(detail))==expected,"exact execution detail mismatch")
+              print("PASS exact failed execution detail matches history",flush=True)
+              # Broader bounded classification, no arbitrary error message output.
+              extra_console={
+                  "MountStage":"Message == 'STAGE SYNTHETIC MOUNT CHECK'",
+                  "CUDAStage":"Message == 'STAGE CUDA PREFLIGHT'",
+                  "Permission":"Message contains 'PermissionError' or Message contains 'Permission denied'",
+                  "MissingFile":"Message contains 'FileNotFoundError' or Message contains 'No such file or directory'",
+                  "MountMissing":"Message contains 'Missing mount'",
+                  "WrongMountMode":"Message contains 'Wrong mount mode'",
+                  "RuntimeError":"Message contains 'RuntimeError'",
+                  "ImportError":"Message contains 'ImportError' or Message contains 'ModuleNotFoundError'",
+                  "DiskFull":"Message contains 'No space left on device'",
+                  "SignalKilled":"Message contains 'SIGKILL' or Message contains 'Killed'",
+                  "InvalidApproval":"Message contains 'approval' and Message contains 'AssertionError'"
+              }
+              extra_system={
+                  "Created":"Metadata contains 'ContainerCreated' or Metadata contains 'Successfully created container'",
+                  "Started":"Metadata contains 'ContainerStarted' or Metadata contains 'Successfully started container'",
+                  "Exit1":"Metadata contains 'exit code 1' or Metadata contains 'exit code: 1' or Metadata contains 'ExitCode: 1'",
+                  "Exit137":"Metadata contains 'exit code 137' or Metadata contains 'exit code: 137' or Metadata contains 'ExitCode: 137'",
+                  "OOM":"Metadata contains 'OOMKilled' or Metadata contains 'out of memory'",
+                  "ImageFailure":"Metadata contains 'ImagePullBackOff' or Metadata contains 'ErrImagePull'",
+                  "Scheduling":"Metadata contains 'FailedScheduling' or Metadata contains 'Unschedulable'",
+                  "Stop":"Metadata contains 'Stopping' or Metadata contains 'Killing'",
+                  "TerminalFailure":"Metadata contains 'JobExecutionFailed' or Metadata contains 'ExecutionFailed'"
+              }
+              for label,table,conditions in (("console","ContainerAppConsoleLogs",rules|extra_console),("system","ContainerAppSystemLogs",system|extra_system)):
+                  q=table+window+linked+(msg if label=="console" else "")
+                  values=counts(q,conditions)
+                  if values is not None:print("DIAG "+label+" "+json.dumps(values,sort_keys=True,separators=(",",":")),flush=True)
+                  else:print("DIAG "+label+" unavailable",flush=True)
+                  # Show UTC times for selected fixed event classes, not raw logs.
+                  for k in (("MountStage","CUDAStage","BF16","Generation","Traceback","ChildFailed","Timeout","OOM") if label=="console" else ("GPUActive","ImagePull","MountFailure","AuthFailure","Created","Started","Exited","Deadline","Terminated")):
+                      if values is None or not values.get(k):continue
+                      rr=query(q+" | where "+conditions[k]+" | summarize First=min(TimeGenerated), Last=max(TimeGenerated)")
+                      if rr and len(rr)==1:
+                          first=ts(rr[0].get("First"));last=ts(rr[0].get("Last"))
+                          if first and last:print("EVENT "+label+" "+k+" "+first.isoformat()+" .. "+last.isoformat(),flush=True)
+                  if label=="console" and values and values.get("Linked"):
+                      # Only identify traceback line numbers from the known in-memory bootstrap,
+                      # never echo source lines, local paths, or exception text.
+                      frames=query(q+" | where Message contains 'File ' and Message contains 'line ' | project Message | take 30")
+                      if frames:
+                          linenos=set()
+                          for x in frames:
+                              for m in re.finditer(r'File "<string>", line ([0-9]{1,4})',x.get("Message","")):linenos.add(int(m.group(1)))
+                          if linenos:print("DIAG bootstrap traceback line numbers "+",".join(str(x) for x in sorted(linenos)),flush=True)
+              print("HOLD failure diagnosis only; no automatic replay",flush=True)
+              raise SystemExit("BLOCKED fifth GPU execution "+status+"; no replay; diagnose only")
           required=("Unix","Models","Approval","Work","Empty","BF16","Generation","Result","Complete")
           need(cc is not None and all(cc[k]==1 for k in required),"successful execution missing unique required console markers")
           # Parse the exact result message in memory, print only validated digest/fixture metadata.
