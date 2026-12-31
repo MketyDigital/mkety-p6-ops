@@ -301,6 +301,30 @@ def inspect_contract(found):
         # Structural diagnostics only; no literal text, identifiers, or source.
         for x in assignments:
             print("CONTRACT pre-request assignment line "+str(x.lineno)+" expression "+type(x.value).__name__+" resolved "+str(all(isinstance(n,ast.Name) and n.id in vals for n in (x.targets if isinstance(x,ast.Assign) else [x.target]))),flush=True)
+        # Enumerate only structural characteristics of the exact local
+        # call graph, not function names, source, literals or arbitrary data.
+        queue=[]
+        for x in assignments:
+            if isinstance(x.value,ast.Call):
+                cn=call_name(x.value.func)
+                if cn in bf:queue.append(cn)
+                print("FIXTURE assignment line "+str(x.lineno)+" local function "+str(cn in bf)+" positional "+str(len(x.value.args))+" keyword "+str(len(x.value.keywords)),flush=True)
+        seen=set()
+        while queue:
+            n=queue.pop()
+            if n in seen:continue
+            seen.add(n);need(len(seen)<=16,"fixture dependency bound")
+            f=bf[n]
+            print("FIXTURE helper lines "+str(f.lineno)+"-"+str(f.end_lineno)+" statement types "+",".join(type(x).__name__ for x in f.body),flush=True)
+            for x in ast.walk(f):
+                if isinstance(x,ast.Call):
+                    cn=call_name(x.func)
+                    if cn in bf and cn not in seen:queue.append(cn)
+                    known={"require","json.loads","json.load","json_file","Path","str","int","dict","len","set","read_text","open","isinstance","hashlib.sha256"}
+                    last=cn.rsplit(".",1)[-1]
+                    safe=cn if cn in known else last if last in {"read_text","open","get","hexdigest","encode","is_file","is_symlink","stat"} else "local-helper" if cn in bf else "other"
+                    print("FIXTURE helper call line "+str(x.lineno)+" "+safe+" args "+str(len(x.args))+" kwargs "+str(len(x.keywords)),flush=True)
+                if isinstance(x,ast.Return):print("FIXTURE return line "+str(x.lineno)+" AST "+type(x.value).__name__,flush=True)
         print("CONTRACT fixed request expression not statically resolved; no request reconstruction claim",flush=True);return
     need(isinstance(request,dict),"fixed request object")
     fieldnames={"model","codeRevision","weightsManifestSha256","attemptKey","mode","prompt","durationMs","aspectRatio","maxExecutionSeconds","source","resolution"}
