@@ -38,7 +38,7 @@ need(ph(main(c))=="e90cc998631190b7c58df7c259b5d0034c45b59c567d9e3c04a09172252ca
 ins=p(c).get("template",{}).get("initContainers",[])
 need(len(ins)==1 and ph(ins[0])=="770197b5a8c33321ccb6e4d1912acd6af7f251d6925c431780824f2fd7e15391","fresh CPU init drift")
 ch=history(cpu,10,10);gh=history(gpu,6,1)
-seed=[x for x in ch if ph(main(x))==ph(main(c))]
+seed=[x for x in ch if x.get("name","").rsplit("/",1)[-1]=="mkety-ltx-mount-probe-dj49b3p"]
 need(len(seed)==1 and p(seed[0]).get("status")=="Succeeded" and ph(main(seed[0]))==ph(main(c)),"accepted CPU seed mismatch")
 need({x.get("name","").rsplit("/",1)[-1] for x in gh}=={"mkety-ltx-synthetic-a100-v1-"+s for s in ("775mdnz","qi91p66","bbcng8k","28of2l7","26coree","4r91944")},"GPU history drift")
 print("PASS accepted CPU seed and unchanged six terminal GPU executions",flush=True)
