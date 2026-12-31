@@ -75,8 +75,15 @@ class RequestBoundBridge:
         try:
             start=time.monotonic()
             with SyntheticJournal(fd,request_sha256=self.sha) as journal:
+                mandatory=("request-validation","cache-validation","source-validation","cuda-preflight","inference","native-validation","output-validation","result-persist")
+                ordered=[]
                 def report(record):
                     validate_record(record)
+                    if record["event"]=="start":
+                        candidate=tuple(ordered+[record["stage"]])
+                        with_encode=mandatory[:6]+("encode",)+mandatory[6:]
+                        require(any(candidate==sequence[:len(candidate)] for sequence in (mandatory,with_encode)),"unexpected-stage-order")
+                        ordered.append(record["stage"])
                     journal(record)  # persist before console; fail closed on write failure
                     self.console(record)
                 tracker=DeadlineTracker(report,start+self.limit)
