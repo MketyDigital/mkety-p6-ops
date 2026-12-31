@@ -54,7 +54,7 @@ def main():
     a=g.cli(["account","show"]);need(a.get("id")==g.SUB==os.environ["SUB"] and a.get("tenantId")==os.environ["TENANT"] and a.get("state")=="Enabled","subscription")
     c=g.arm_get(g.CPU);gpu=g.arm_get(g.GPU);loader=p.get(p.PROBE)
     need(g.payload(g.container(c))==p.CPU_SHA and g.payload(g.container(gpu))==p.GPU_SHA and g.payload(g.container(loader))==p.PROBE_SHA,"original payloads")
-    g.hist(g.CPU,9,9);g.hist(g.GPU,6,1)
+    ch=g.hist(g.CPU,9,9);gh=g.hist(g.GPU,6,1)
     h=p.get(p.PROBE+"/executions",g.EXAPI);rows=h.get("value",[])
     need(not h.get("nextLink") and len(rows)==11 and all(g.prop(x).get("status") in ("Succeeded","Failed","Stopped","Canceled","Cancelled") for x in rows),"terminal histories")
     exact=[x for x in rows if x.get("name","").rsplit("/",1)[-1]==FAILED]
@@ -76,6 +76,7 @@ def main():
     print("PLAN mount-aware CPU override SHA256 "+g.digest(t)+" bytes "+str(len(t["containers"][0]["args"][0].encode())),flush=True)
     print("HOLD compile-only; model mount if inherited is readable, not isolated from trusted imports; no weight load requested; separate owner approval required for another CPU start",flush=True)
     print("PASS no Azure mutation, permissions, package changes, GPU or CPU dispatch",flush=True)
+    return t,g.digest({"loader":g.job_spec(loader),"loaderHistory":g.execution_spec(rows),"cpu":g.job_spec(c),"gpu":g.job_spec(gpu),"cpuHistory":g.execution_spec(ch),"gpuHistory":g.execution_spec(gh),"modelAlias":af,"override":t})
 if __name__=="__main__":
     try:main()
     except (KeyError,ValueError,TypeError,SyntaxError):raise SystemExit("BLOCKED unexpected preview shape") from None
