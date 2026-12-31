@@ -80,5 +80,38 @@ def inspect_gpu_environment(job,found):
         if isinstance(value,dict) and all(isinstance(x,str) for x in value):
             print("ENV helper literal dict keys "+(",".join(sorted(set(value)&SAFE)) or "none")+" other count "+str(len(set(value)-SAFE)),flush=True)
         todo.extend(sorted({n.id for n in ast.walk(node) if isinstance(n,ast.Name) and isinstance(n.ctx,ast.Load)}&set(globals)-seen))
+    # Recognize the observed three-statement filtered copy/update/return.
+    # Resolve only fixed literal globals; do not evaluate process values.
+    if len(fn.body)==3 and isinstance(fn.body[0],ast.Assign) and isinstance(fn.body[1],ast.Expr) and isinstance(fn.body[2],ast.Return):
+        assign,expr,ret=fn.body
+        if len(assign.targets)==1 and isinstance(assign.targets[0],ast.Name) and isinstance(assign.value,ast.DictComp):
+            var=assign.targets[0].id;comp=assign.value
+            upd=expr.value
+            if isinstance(upd,ast.Call) and label(upd.func)==var+".update" and len(upd.args)==1 and not upd.keywords and isinstance(upd.args[0],ast.Name) and isinstance(ret.value,ast.Name) and ret.value.id==var and len(comp.generators)==1:
+                gen=comp.generators[0]
+                if isinstance(gen.target,ast.Tuple) and len(gen.target.elts)==2 and all(isinstance(x,ast.Name) for x in gen.target.elts) and not gen.is_async:
+                    k,v=gen.target.elts
+                    if isinstance(comp.key,ast.Name) and comp.key.id==k.id and isinstance(comp.value,ast.Name) and comp.value.id==v.id and isinstance(gen.iter,ast.Call) and label(gen.iter.func)=="os.environ.items" and not gen.iter.args and not gen.iter.keywords and len(gen.ifs)==1:
+                        cond=gen.ifs[0]
+                        if isinstance(cond,ast.Compare) and isinstance(cond.left,ast.Name) and cond.left.id==k.id and len(cond.ops)==1 and isinstance(cond.ops[0],ast.In) and isinstance(cond.comparators[0],ast.Name):
+                            allowed=globals.get(cond.comparators[0].id,[])
+                            fixed=globals.get(upd.args[0].id,[])
+                            if len(allowed)==len(fixed)==1:
+                                av=ast.literal_eval(allowed[0]);fv=ast.literal_eval(fixed[0])
+                                need(isinstance(av,(set,tuple,list)) and all(isinstance(x,str) for x in av) and isinstance(fv,dict) and all(isinstance(x,str) and isinstance(y,str) for x,y in fv.items()),"literal env maps")
+                                print("PASS GPU helper is fixed allowlisted inherited environment plus fixed overrides",flush=True)
+                                expected={"PATH":"/usr/local/bin:/usr/bin:/bin","PYTHONPATH":"/opt/ltx-core:/opt/ltx-pipelines","HF_HUB_OFFLINE":"1","TRANSFORMERS_OFFLINE":"1","PYTHONDONTWRITEBYTECODE":"1","TOKENIZERS_PARALLELISM":"false","CUDA_VISIBLE_DEVICES":"","HOME":"/tmp","OMP_NUM_THREADS":"2","MKL_NUM_THREADS":"2"}
+                                # Use actual CPU literals from exact successful preview
+                                # rather than assert the above unverified constants.
+                                from step109_mount_preview import build
+                                from step104_cpu_preview import get,PROBE
+                                import step90_gpu as g
+                                cp=ast.parse(build(job,get(PROBE))["containers"][0]["args"][0])
+                                calls=[n for n in ast.walk(cp) if isinstance(n,ast.Call) and label(n.func)=="os.execve"]
+                                need(len(calls)==1 and isinstance(calls[0].args[2],ast.Dict),"CPU fixed environment")
+                                expected=ast.literal_eval(calls[0].args[2])
+                                for key in sorted(set(expected)&SAFE):
+                                    state="same-fixed" if key in fv and fv[key]==expected[key] else "different-fixed" if key in fv else "inherited-if-present" if key in av else "absent-from-GPU-map"
+                                    print("COMPARE "+key+" "+state,flush=True)
     print("HOLD static global key inventory is not actual process environment or proof of import causality",flush=True)
     print("PASS exact GPU environment helper source located; no runtime environment or import execution observed",flush=True)
