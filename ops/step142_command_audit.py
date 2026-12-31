@@ -480,6 +480,26 @@ def main():
     print("COMMAND marker flag AST ancestors "+",".join(type(n).__name__ for n in chain),flush=True)
     guarded=any(isinstance(n,(ast.If,ast.IfExp,ast.BoolOp,ast.Match,ast.For,ast.While,ast.comprehension,ast.Try)) for n in chain)
     print("COMMAND marker flag syntactically conditional "+str(guarded),flush=True)
+    tests=[n for n in chain if isinstance(n,ast.If)]
+    need(len(tests)==1,"unique marker condition")
+    test=tests[0].test
+    # Allow only public manifest field names; no private values or paths.
+    permitted={"marker_root","marker_root_path","marking","marking_pack","marker_pack","markers","video_marker","audio_marker","weights","request","mode","text","image","audio","video"}
+    literals={n.value for n in ast.walk(test) if isinstance(n,ast.Constant) and isinstance(n.value,str)}
+    names={n.id for n in ast.walk(test) if isinstance(n,ast.Name)}
+    print("COMMAND marker predicate AST "+",".join(sorted({type(n).__name__ for n in ast.walk(test)})),flush=True)
+    print("COMMAND marker predicate public identifiers "+",".join(sorted(names&permitted))+" other count "+str(len(names-permitted)),flush=True)
+    print("COMMAND marker predicate public keys "+",".join(sorted(literals&permitted))+" other count "+str(len(literals-permitted)),flush=True)
+    # Trace only literal occurrences of this same field in the two pinned
+    # modules, not any paths or model-file contents.
+    for key in sorted(literals&permitted):
+        for label,src in (("runner",found["opt/mkety-ltx/runner.py"]),("benchmark",found["opt/mkety-ltx/benchmark_runtime.py"])):
+            t=ast.parse(src)
+            for fun in (n for n in t.body if isinstance(n,ast.FunctionDef)):
+                hits=[n.lineno for n in ast.walk(fun) if isinstance(n,ast.Constant) and n.value==key]
+                if hits:
+                    print("COMMAND marker key "+key+" module "+label+" function lines "+str(fun.lineno)+"-"+str(fun.end_lineno)+" occurrences "+",".join(map(str,sorted(hits))),flush=True)
+
     print("HOLD syntax does not establish execution if an earlier control-flow exit occurs",flush=True)
 
     print("HOLD absent literal flag does not establish upstream default; compare pinned CLI and model checkpoint metadata separately",flush=True)
