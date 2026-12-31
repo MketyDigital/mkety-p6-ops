@@ -24,6 +24,7 @@ def isolate(gpu):
     need(len(f)==1,"unique filter definition")
     source=ast.get_source_segment(hits[0],f[0])
     need(isinstance(source,str) and source.startswith("def restrict_local():") and 0<len(source.encode())<16384,"filter source boundary")
+    need(hashlib.sha256(source.encode()).hexdigest()=="85b20e1bf61abaac0e8118cf1ed1e8ee4c8aa7bb19b2f6a9aae142ad90d63518","exact filter source identity")
     parsed=ast.parse(source)
     need(len(parsed.body)==1 and ast.dump(parsed.body[0],include_attributes=False)==ast.dump(f[0],include_attributes=False),"filter extraction equality")
     names={x.get_name() for x in symtable.symtable(source,"<filter>","exec").get_children()[0].get_symbols() if x.is_global() and x.is_referenced()}
