@@ -9,7 +9,7 @@ class SourceTests(unittest.TestCase):
     def test_exact_source_bytes(self):
         source="import os\n\ndef restrict_local():\n    # Preserve exact spelling and indentation.\n    assert os.geteuid() == 10001\n    return ( 1 )\n\nprint('fixture')\n"
         gpu,digest=self.gpu(source)
-        with patch.object(p,"GPU_SHA",digest):
+        with patch.object(p,"GPU_SHA",digest),patch.object(p,"FILTER_SOURCE_SHA",hashlib.sha256(source.split("\n\n")[1].encode()).hexdigest()):
             self.assertEqual(p.isolate(gpu),source.split("\n\n")[1])
     def test_changed_payload_rejected(self):
         gpu,digest=self.gpu("def restrict_local():\n    return 1\n")
@@ -22,6 +22,6 @@ class SourceTests(unittest.TestCase):
             with self.assertRaises(SystemExit):p.isolate(gpu)
     def test_unapproved_dependency_rejected(self):
         gpu,digest=self.gpu("def restrict_local():\n    return unexpected_global()\n")
-        with patch.object(p,"GPU_SHA",digest):
+        with patch.object(p,"GPU_SHA",digest),patch.object(p,"FILTER_SOURCE_SHA",hashlib.sha256(b"def restrict_local():\n    return unexpected_global()").hexdigest()):
             with self.assertRaises(SystemExit):p.isolate(gpu)
 if __name__=="__main__":unittest.main()
