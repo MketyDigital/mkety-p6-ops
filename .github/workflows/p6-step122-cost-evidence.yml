@@ -1,0 +1,114 @@
+name: P6 Step 122 six GPU historical cost evidence (read-only)
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/p6-step122-cost-evidence.yml'
+permissions: {}
+concurrency:
+  group: p6-azure-readonly
+  cancel-in-progress: false
+jobs:
+  audit:
+    if: github.repository_id == '1519147340' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    permissions:
+      id-token: write
+    steps:
+      - name: Authenticate audit identity
+        uses: azure/login@a457da9ea143d694b1b9c7c869ebb04ebe844ef5
+        with:
+          client-id: ${{ secrets.P6_AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.P6_AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.P6_AZURE_SUBSCRIPTION_ID }}
+      - name: Inspect exact job cost visibility and allocation meter availability
+        env:
+          AZURE_CORE_OUTPUT: none
+          SUB: ${{ secrets.P6_AZURE_SUBSCRIPTION_ID }}
+          TENANT: ${{ secrets.P6_AZURE_TENANT_ID }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json,os,subprocess,hashlib,re
+          from decimal import Decimal
+          from datetime import datetime,timezone
+          def need(ok,label):
+              if not ok:raise SystemExit("BLOCKED "+label)
+          def az(args,optional=False):
+              p=subprocess.run(["az",*args,"--only-show-errors","-o","json"],capture_output=True,text=True,timeout=50)
+              if p.returncode:
+                  if optional:return None
+                  raise SystemExit("BLOCKED Azure read failed")
+              try:return json.loads(p.stdout,parse_float=Decimal)
+              except ValueError:
+                  if optional:return None
+                  raise SystemExit("BLOCKED Azure response invalid")
+          sub=os.environ["SUB"];a=az(["account","show"])
+          need(sub=="693b87c2-606b-4cd5-8ebb-3b8f36a1a9ad" and a.get("id")==sub and a.get("tenantId")==os.environ["TENANT"] and a.get("state")=="Enabled","subscription")
+          rg="/subscriptions/"+sub+"/resourceGroups/mkety-shared-prod-rg"
+          job=rg+"/providers/Microsoft.App/jobs/mkety-ltx-synthetic-a100-v1"
+          def get(path,version,optional=False):
+              return az(["rest","--method","get","--url","https://management.azure.com"+path+"?api-version="+version,"--subscription",sub],optional)
+          def p(d):return d.get("properties",{})
+          def ts(v):
+              if not isinstance(v,str):return None
+              a=datetime.fromisoformat(v.replace("Z","+00:00"))
+              need(a.utcoffset() is not None,"timezone missing")
+              return a.astimezone(timezone.utc)
+          h=get(job+"/executions","2026-01-01")
+          rows=h.get("value",[])
+          need(not h.get("nextLink") and {x.get("name","").rsplit("/",1)[-1] for x in rows}=={"mkety-ltx-synthetic-a100-v1-"+z for z in ("775mdnz","qi91p66","bbcng8k","28of2l7","26coree","4r91944")} and len(rows)==6 and sum(p(x).get("status")=="Succeeded" for x in rows)==1 and sum(p(x).get("status")=="Failed" for x in rows)==5,"historical GPU inventory drift")
+          missing=0
+          for x in rows:
+              name=x.get("name","").rsplit("/",1)[-1]
+              need(re.fullmatch(r"mkety-ltx-synthetic-a100-v1-[a-z0-9]+",name) is not None,"execution name")
+              q=p(x);st=ts(q.get("startTime"));en=ts(q.get("endTime"))
+              need(st is not None and st.date().isoformat() in {"2026-12-30","2026-12-31"},"historical execution date")
+              if en is None:missing+=1
+              else:need(en>=st,"execution timestamps")
+              print("EXECUTION "+name+" "+q["status"]+" ARM end "+("present" if en else "unavailable")+"; not allocated seconds",flush=True)
+          print("PASS six prior terminal GPU executions; missing ARM end timestamps "+str(missing),flush=True)
+          defs=get(job+"/providers/Microsoft.Insights/metricDefinitions","2018-01-01",True)
+          if defs is None or defs.get("nextLink"):
+              print("METER metric definitions unavailable",flush=True)
+          else:
+              candidates=[]
+              for x in defs.get("value",[]):
+                  n=x.get("name",{}).get("value","");dims={d.get("value","").lower() for d in x.get("dimensions",[])}
+                  if "gpu" in n.lower() and "executionname" in dims and ("allocat" in n.lower() or "bill" in n.lower()) and str(x.get("unit","")).lower() in {"seconds","count"}:
+                      candidates.append(n)
+              print("METER advertised exact execution allocation-like metrics "+str(len(candidates)),flush=True)
+              print("METER discovery alone is not a validated provider allocation receipt",flush=True)
+          # Exactly one resource-filtered query. Do not output raw cost rows or
+          # full account amounts. Report only row coverage and a coarse band.
+          body={"type":"ActualCost","timeframe":"Custom","timePeriod":{"from":"2026-12-30T00:00:00Z","to":datetime.now(timezone.utc).isoformat()},"dataset":{"granularity":"Daily","aggregation":{"totalCost":{"name":"PreTaxCost","function":"Sum"}},"grouping":[{"type":"Dimension","name":"ResourceId"}],"filter":{"dimensions":{"name":"ResourceId","operator":"In","values":[job]}}}}
+          cost=az(["rest","--method","post","--url","https://management.azure.com"+rg+"/providers/Microsoft.CostManagement/query?api-version=2025-03-01","--subscription",sub,"--body",json.dumps(body)],True)
+          if cost is None:
+              print("COST scoped query unavailable; no historical spend established",flush=True)
+          else:
+              cp=p(cost);rr=cp.get("rows",[]);cols=[x.get("name","").lower() for x in cp.get("columns",[])]
+              need(not cp.get("nextLink") and isinstance(rr,list) and len(rr)<=20 and len(cols)==len(set(cols)),"cost query partial or unexpected shape")
+              if not rr:
+                  print("COST no rows reported; this is not evidence of zero charges",flush=True)
+              else:
+                  ci=next((cols.index(x) for x in ("pretaxcost","totalcost","cost") if x in cols),None)
+                  need(ci is not None and {"resourceid","currency","usagedate"}<=set(cols),"cost query columns")
+                  sums={};days=set()
+                  for row in rr:
+                      need(isinstance(row,list) and len(row)==len(cols),"cost row shape")
+                      need(str(row[cols.index("resourceid")]).lower()==job.lower(),"unexpected cost resource")
+                      day=str(row[cols.index("usagedate")]);need(day in {"20261230","20261231"},"cost row outside period");days.add(day)
+                      cur=str(row[cols.index("currency")]).upper();need(re.fullmatch(r"[A-Z]{3}",cur) is not None,"currency")
+                      val=Decimal(str(row[ci]));need(val.is_finite(),"cost numeric value")
+                      sums[cur]=sums.get(cur,Decimal(0))+val
+                  print("COST exact diagnostic-job daily rows "+str(len(rr))+"; covered days "+str(len(days))+" of 2; no pagination",flush=True)
+                  if set(sums)=={"USD"}:
+                      v=sums["USD"]
+                      band="negative adjustment" if v<0 else "zero reported" if v==0 else "above zero through USD 2" if v<=2 else "above USD 2 through USD 5" if v<=5 else "above USD 5"
+                      print("COST provisional aggregate band: "+band,flush=True)
+                  else:print("COST aggregate non-USD or mixed currency; band withheld",flush=True)
+          print("HOLD exact per-execution billed allocation receipts not established; aggregate daily rows and wall time are not exact allocation meters",flush=True)
+          print("PASS read-only historical evidence collection; no GPU dispatch",flush=True)
+          PY
