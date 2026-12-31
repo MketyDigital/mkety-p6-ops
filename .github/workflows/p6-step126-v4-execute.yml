@@ -1,0 +1,74 @@
+name: P6 Step 126 ONE v4 A100 diagnostic (historical billing incomplete)
+on:
+  workflow_dispatch:
+    inputs:
+      approval:
+        description: "Type ONE-V4-A100-BILLING-INCOMPLETE to authorize one paid diagnostic"
+        required: true
+        type: string
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/p6-step126-v4-execute.yml'
+      - 'ops/step122_gpu.py'
+      - 'ops/step122_admission.py'
+permissions: {}
+concurrency:
+  group: p6-step89-controlled
+  cancel-in-progress: false
+jobs:
+  plan:
+    if: github.repository_id == '1519147340' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      fingerprint: ${{ steps.plan.outputs.fingerprint }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Authenticate read-only
+        uses: azure/login@a457da9ea143d694b1b9c7c869ebb04ebe844ef5
+        with:
+          client-id: ${{ secrets.P6_AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.P6_AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.P6_AZURE_SUBSCRIPTION_ID }}
+      - name: Validate exact fresh GPU template and unchanged infrastructure
+        id: plan
+        env:
+          AZURE_CORE_OUTPUT: none
+          P6_MODE: plan
+          SUB: ${{ secrets.P6_AZURE_SUBSCRIPTION_ID }}
+          TENANT: ${{ secrets.P6_AZURE_TENANT_ID }}
+        run: python3 -B ops/step122_gpu.py
+  apply:
+    name: One v4 A100 synthetic diagnostic (prior exact billing incomplete)
+    needs: plan
+    if: github.repository_id == '1519147340' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && github.run_attempt == 1 && needs.plan.result == 'success' && inputs.approval == 'ONE-V4-A100-BILLING-INCOMPLETE'
+    environment: p6-diagnostic-write
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Authenticate approved diagnostic writer
+        uses: azure/login@a457da9ea143d694b1b9c7c869ebb04ebe844ef5
+        with:
+          client-id: ${{ secrets.P6_AZURE_WRITE_CLIENT_ID }}
+          tenant-id: ${{ secrets.P6_AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.P6_AZURE_SUBSCRIPTION_ID }}
+      - name: Revalidate and submit exactly one bounded A100 diagnostic
+        env:
+          AZURE_CORE_OUTPUT: none
+          P6_MODE: apply
+          P6_PLAN_FINGERPRINT: ${{ needs.plan.outputs.fingerprint }}
+          P6_DIAGNOSTIC_APPROVAL: ${{ inputs.approval }}
+          TENANT: ${{ secrets.P6_AZURE_TENANT_ID }}
+        run: python3 -B ops/step122_gpu.py
