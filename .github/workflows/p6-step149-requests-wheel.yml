@@ -1,0 +1,23 @@
+name: P6 Step 149 requests repair wheel verification
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/p6-step149-requests-wheel.yml'
+      - 'ops/step149_requests_repair.py'
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository_id == '1519147340' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Fetch only the public pinned wheel; no package installation
+        run: |
+          mkdir -p /tmp/p6-wheel
+          python3 -m pip download --no-deps --only-binary=:all: --index-url https://pypi.org/simple --dest /tmp/p6-wheel requests==2.34.2
+          python3 -B ops/step149_requests_repair.py wheel /tmp/p6-wheel/requests-2.34.2-py3-none-any.whl
