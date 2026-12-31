@@ -1,0 +1,40 @@
+name: P6 Step 152 immutable repair build context check
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/p6-step152-context-check.yml'
+      - 'ops/step152_owner_build.py'
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository_id == '1519147340' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Verify exact owner context, without Azure or build
+        run: |
+          python3 -B - <<'PY'
+          import sys,tempfile
+          from pathlib import Path
+          sys.path.insert(0,"ops")
+          import step152_owner_build as owner
+          with tempfile.TemporaryDirectory() as t:
+              root=Path(t);ctx=owner.prepare(root)
+              sys.path.insert(0,str(root))
+              import step149_requests_repair as wheel
+              import step151_repair_smoke as smoke
+              wheel.read_wheel(ctx/owner.WHEEL)
+              assert len(smoke.TARGETS)==29
+              d=(ctx/"Dockerfile").read_text()
+              assert d.count("RUN --network=none")==2
+              assert "--no-index --no-deps --no-compile --require-hashes" in d
+              assert "FROM repair AS verify" in d and "FROM repair AS candidate" in d
+              assert "COPY --from=verify" in d and "USER 10001:10001" in d
+              assert "sha256:fd5ca5f14260ba67a754ca662e847c3b3dfef35254a2e64f02f254f649c6d557" in d
+              print("PASS exact context, 29 fixed smoke targets, offline install/verification gates and pinned rollback digest; no build")
+          PY
