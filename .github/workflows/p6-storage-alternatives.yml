@@ -1,0 +1,72 @@
+name: P6 alternative storage and compute compatibility (read-only)
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/p6-storage-alternatives.yml'
+permissions: {}
+concurrency:
+  group: p6-azure-readonly
+  cancel-in-progress: false
+jobs:
+  audit:
+    if: github.repository_id == '1519147340' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    permissions:
+      id-token: write
+    steps:
+      - uses: azure/login@a457da9ea143d694b1b9c7c869ebb04ebe844ef5
+        with:
+          client-id: ${{ secrets.P6_AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.P6_AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.P6_AZURE_SUBSCRIPTION_ID }}
+      - name: Inspect only existing storage capabilities and regional GPU options
+        env:
+          SUB: ${{ secrets.P6_AZURE_SUBSCRIPTION_ID }}
+          TENANT: ${{ secrets.P6_AZURE_TENANT_ID }}
+          AZURE_CORE_OUTPUT: none
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json,os,subprocess
+          def read(args):
+              p=subprocess.run(["az",*args,"--only-show-errors","-o","json"],capture_output=True,text=True,timeout=65)
+              if p.returncode:return None
+              try:return json.loads(p.stdout)
+              except ValueError:return None
+          def require(ok,msg):
+              if not ok:raise SystemExit("BLOCKED "+msg)
+          sub=os.environ["SUB"]
+          a=read(["account","show"])
+          require(a and sub=="693b87c2-606b-4cd5-8ebb-3b8f36a1a9ad" and a.get("id")==sub and a.get("tenantId")==os.environ["TENANT"] and a.get("state")=="Enabled","subscription")
+          base="/subscriptions/"+sub+"/resourceGroups/mkety-shared-prod-rg/providers/Microsoft.Storage/storageAccounts/"
+          def get(path,api):
+              return read(["rest","--method","get","--url","https://management.azure.com"+path+"?api-version="+api,"--subscription",sub])
+          for label,account,share in (("model","mketymodelsprod","models"),("attempt","mketyattemptsprod","attempts")):
+              d=get(base+account,"2025-06-01")
+              s=get(base+account+"/fileServices/default/shares/"+share,"2025-06-01")
+              require(d and s,"existing "+label+" storage metadata unavailable")
+              p=d.get("properties",{});q=s.get("properties",{})
+              k=d.get("kind");sku=d.get("sku",{}).get("name");protocol=q.get("enabledProtocols")
+              require(k in {"Storage","StorageV2","FileStorage","BlobStorage","BlockBlobStorage"} and isinstance(sku,str) and sku in {"Standard_LRS","Standard_ZRS","Standard_GRS","Standard_GZRS","Standard_RAGRS","Standard_RAGZRS","Premium_LRS","Premium_ZRS","StandardV2_LRS","StandardV2_ZRS","PremiumV2_LRS","PremiumV2_ZRS"},"unexpected account class")
+              require(protocol in ("SMB","NFS") or protocol is None,"unexpected file protocol")
+              require(p.get("publicNetworkAccess")=="Disabled" and p.get("allowSharedKeyAccess") is False,"private/keyless posture drift")
+              print("STORAGE "+label+" kind="+k+" sku="+sku+" protocol="+(protocol or "not reported")+" secureTransfer="+str(p.get("supportsHttpsTrafficOnly"))+" quotaGiB="+str(q.get("shareQuota") if type(q.get("shareQuota")) is int else "not reported"),flush=True)
+          # Metadata only: no account keys, tokens, share contents or other billing data.
+          # Regional SKU visibility does not establish allocatable capacity or quota.
+          skus=read(["vm","list-skus","--location","westus3","--size","Standard_NC24ads_A100_v4","--all","--subscription",sub])
+          if skus is None:print("COMPUTE alternative VM SKU visibility unavailable",flush=True)
+          else:
+              matches=[x for x in skus if x.get("name")=="Standard_NC24ads_A100_v4" and x.get("resourceType")=="virtualMachines"]
+              print("COMPUTE alternative A100 VM regional SKU records "+str(len(matches)),flush=True)
+              if len(matches)==1:
+                  x=matches[0]
+                  print("COMPUTE listed subscription/location restrictions "+str(len(x.get("restrictions",[]))),flush=True)
+                  caps={c.get("name"):c.get("value") for c in x.get("capabilities",[])}
+                  for key in ("vCPUs","MemoryGB","GPUs","MaxDataDiskCount"):
+                      val=caps.get(key,"")
+                      if isinstance(val,str) and val.replace(".","",1).isdigit():print("COMPUTE "+key+" "+val,flush=True)
+          print("HOLD alternate backend needs cost, quota, isolation, and live acceptance; no changes or allocations",flush=True)
+          PY
