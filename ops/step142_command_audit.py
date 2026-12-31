@@ -522,6 +522,37 @@ def main():
                     print("COMMAND marker assignment "+label+" line "+str(n.lineno)+" shape "+shape(n.value),flush=True)
                 if isinstance(n,ast.Call) and isinstance(n.func,ast.Name) and n.func.id=="command":
                     print("COMMAND caller "+label+" line "+str(n.lineno)+" argument shapes "+",".join(shape(x) for x in n.args)+" marker keyword "+",".join(shape(x.value) for x in n.keywords if x.arg=="marker_root"),flush=True)
+    # Trace destructuring and callback wiring; previous simple-assignment
+    # audit deliberately did not resolve tuple assignments.
+    bt=ast.parse(found["opt/mkety-ltx/benchmark_runtime.py"])
+    rt=ast.parse(found["opt/mkety-ltx/runner.py"])
+    rf={n.name:n for n in rt.body if isinstance(n,ast.FunctionDef)}
+    bf={n.name:n for n in bt.body if isinstance(n,ast.FunctionDef)}
+    execute=rf["execute"];synth=bf["synthetic_a100"]
+    binds=[]
+    for n in ast.walk(execute):
+        if isinstance(n,ast.Assign) and any(isinstance(x,ast.Name) and x.id=="marker_root" and isinstance(x.ctx,ast.Store) for t in n.targets for x in ast.walk(t)):
+            print("COMMAND marker store runner line "+str(n.lineno)+" RHS "+shape(n.value)+" target types "+",".join(type(t).__name__ for t in n.targets),flush=True)
+            if isinstance(n.value,ast.Call) and isinstance(n.value.func,ast.Name):
+                binds.append(n.value.func.id)
+    calls=[n for n in ast.walk(synth) if isinstance(n,ast.Call) and call_name(n.func).rsplit(".",1)[-1]=="execute"]
+    need(len(calls)==1,"exact synthetic runner call")
+    call=calls[0];params=execute.args.posonlyargs+execute.args.args
+    bound={x.arg:y for x,y in zip(params,call.args)}
+    bound.update({k.arg:k.value for k in call.keywords if k.arg is not None})
+    for n in binds:
+        expr=bound.get(n)
+        print("COMMAND marker callback bound "+str(isinstance(expr,ast.Name) and expr.id in bf),flush=True)
+        if isinstance(expr,ast.Name) and expr.id in bf:
+            cb=bf[expr.id]
+            print("COMMAND marker callback source lines "+str(cb.lineno)+"-"+str(cb.end_lineno),flush=True)
+            for r in ast.walk(cb):
+                if isinstance(r,ast.Return):
+                    print("COMMAND marker callback return line "+str(r.lineno)+" shape "+("tuple("+",".join(shape(x) for x in r.value.elts)+")" if isinstance(r.value,(ast.Tuple,ast.List)) else shape(r.value)),flush=True)
+            # Report whether the callback returns a literal non-null path
+            # expression in the marker slot. Actual file existence not read.
+            stores=[r for r in ast.walk(cb) if isinstance(r,(ast.Assign,ast.AnnAssign)) and any(isinstance(x,ast.Name) and x.id in ("marker_root","marking_root","marker") and isinstance(x.ctx,ast.Store) for t in (r.targets if isinstance(r,ast.Assign) else [r.target]) for x in ast.walk(t))]
+            for r in stores:print("COMMAND marker callback assignment line "+str(r.lineno)+" shape "+shape(r.value),flush=True)
     print("HOLD marker binding traced statically; no model file contents or observed branch execution",flush=True)
     # Trace only literal occurrences of this same field in the two pinned
     # modules, not any paths or model-file contents.
