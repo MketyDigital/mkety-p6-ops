@@ -255,6 +255,7 @@ def inspect_contract(found):
                 for stmt in fn.body:
                     if isinstance(stmt,ast.Expr) and isinstance(stmt.value,ast.Constant) and isinstance(stmt.value.value,str):continue
                     if isinstance(stmt,ast.Assign) and len(stmt.targets)==1 and isinstance(stmt.targets[0],ast.Name):local[stmt.targets[0].id]=val(stmt.value,local,depth+1);continue
+                    if isinstance(stmt,ast.Expr) and isinstance(stmt.value,ast.Call) and call_name(stmt.value.func)=="require" and fn.lineno==91 and fn.end_lineno==96:continue
                     if isinstance(stmt,ast.Return):return val(stmt.value,local,depth+1)
                     raise Unresolved()
         raise Unresolved()
@@ -294,7 +295,22 @@ def inspect_contract(found):
         print("CACHE reachable local functions "+str(len(visited))+" helper calls "+str(edges)+" hash-like calls "+str(hashes)+" filesystem metadata/read calls "+str(io_calls)+" unresolved callable expressions "+str(unknown),flush=True)
         print("CACHE static counts do not prove file contents immutable or actual load latency",flush=True)
     try:
-        request=val(dumps[0].args[0],vals)
+        try:request=val(dumps[0].args[0],vals)
+        except (Unresolved,KeyError,TypeError,IndexError):
+            # Project the fixed request through the exact known approval reader.
+            # The approval object is the independently specified Step89 fixture;
+            # no mount guard is evaluated, bypassed in deployed code or credited.
+            need(len(assignments)==1 and assignments[0].lineno==140 and isinstance(assignments[0].value,ast.Call) and not assignments[0].value.args and not assignments[0].value.keywords,"fixture projection call shape")
+            helper=bf.get(call_name(assignments[0].value.func))
+            need(helper is not None and helper.lineno==99 and helper.end_lineno==106,"fixture approval helper identity")
+            reader=[x for x in helper.body if isinstance(x,ast.Assign) and x.lineno==103 and isinstance(x.value,ast.Call) and call_name(x.value.func)=="json.loads"]
+            ret=[x for x in helper.body if isinstance(x,ast.Return) and x.lineno==106]
+            need(len(reader)==len(ret)==1 and len(reader[0].targets)==1 and isinstance(reader[0].targets[0],ast.Name) and isinstance(ret[0].value,ast.Call),"fixture projection AST")
+            builder=bf.get(call_name(ret[0].value.func))
+            need(builder is not None and builder.lineno==91 and builder.end_lineno==96,"fixture builder identity")
+            local=dict(bg);local[reader[0].targets[0].id]=approval.copy()
+            request=val(ret[0].value,local)
+            print("CONTRACT projected request using fixed approval data; no live guard evaluated",flush=True)
     except (Unresolved,KeyError,TypeError,IndexError):
         expr=dumps[0].args[0]
         print("CONTRACT request expression AST "+type(expr).__name__,flush=True)
