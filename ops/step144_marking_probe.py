@@ -95,9 +95,9 @@ def probe_one(index,loader=importlib.import_module):
         return {"target":index,"status":"failed","chain":describe(exc)}
 def valid_record(v,index):
     return (isinstance(v,dict) and set(v)=={"target","status","chain"} and type(v["target"]) is int and v["target"]==index
-        and v["status"] in ("passed","failed") and isinstance(v["chain"],list) and
+        and isinstance(v["status"],str) and v["status"] in ("passed","failed") and isinstance(v["chain"],list) and
         ((v["status"]=="passed" and not v["chain"]) or (v["status"]=="failed" and 1<=len(v["chain"])<=6))
-        and all(isinstance(x,dict) and set(x)=={"kind","dependency"} and x["kind"] in KINDS and x["dependency"] in SAFE_ROOTS|{"unknown"} for x in v["chain"]))
+        and all(isinstance(x,dict) and set(x)=={"kind","dependency"} and isinstance(x["kind"],str) and isinstance(x["dependency"],str) and x["kind"] in KINDS and x["dependency"] in SAFE_ROOTS|{"unknown"} for x in v["chain"]))
 def guard():
     if os.geteuid()!=10001 or os.environ.get("CUDA_VISIBLE_DEVICES")!="" or os.environ.get("HF_HUB_OFFLINE")!="1" or os.environ.get("TRANSFORMERS_OFFLINE")!="1":raise RuntimeError("CPU isolation")
 def child(index):
@@ -141,7 +141,7 @@ def main():
     # Source is supplied by the checked-in preview, not read from model storage.
     source=globals().get("MARKING_CHILD_SOURCE")
     if not isinstance(source,str) or len(source)>20000:raise RuntimeError("fixed child source missing")
-    saved=os.dup(1)
+    saved=os.dup(1);saved_err=os.dup(2)
     try:
         with open(os.devnull,"wb") as sink:
             os.dup2(sink.fileno(),1);os.dup2(sink.fileno(),2)
@@ -157,7 +157,8 @@ def main():
         raw=("DEPENDENCY_METADATA "+json.dumps(result,sort_keys=True,separators=(",",":"))+"\n").encode("ascii")
         if len(raw)>16384:raise RuntimeError("metadata envelope")
         os.write(saved,raw)
-    finally:os.close(saved)
+    finally:
+        os.dup2(saved,1);os.dup2(saved_err,2);os.close(saved);os.close(saved_err)
 if __name__=="__main__":
     try:main()
     except BaseException:raise SystemExit(1) from None
