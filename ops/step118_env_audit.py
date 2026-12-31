@@ -48,4 +48,37 @@ def inspect_gpu_environment(job,found):
                 state="absent" if n is None else "matches CPU" if isinstance(n,ast.Constant) and n.value==v else "different literal" if isinstance(n,ast.Constant) else "dynamic"
                 print("COMPARE "+k+" "+state,flush=True)
         else:print("HOLD helper return map not statically resolved",flush=True)
+    # Follow literal globals referenced by the helper. Only allowlisted key
+    # names, counts, equality checks and structural metadata leave the runner.
+    globals={}
+    for n in tree.body:
+        if isinstance(n,ast.Assign):
+            for t in n.targets:
+                if isinstance(t,ast.Name):
+                    globals.setdefault(t.id,[]).append(n.value)
+    referenced={n.id for n in ast.walk(fn) if isinstance(n,ast.Name) and isinstance(n.ctx,ast.Load)}
+    allowed_calls={"dict","os.environ.get","os.environ.items","os.environ.copy","os.getenv","str","set","tuple","list","sorted"}
+    print("ENV helper statement types "+",".join(type(n).__name__ for n in fn.body),flush=True)
+    for n in ast.walk(fn):
+        if isinstance(n,ast.Call):
+            l=label(n.func)
+            print("ENV helper call "+(l if l in allowed_calls else "other")+" arguments "+str(len(n.args))+" keywords "+str(len(n.keywords)),flush=True)
+    seen=set();todo=sorted(referenced&set(globals))
+    while todo:
+        name=todo.pop()
+        if name in seen:continue
+        seen.add(name);need(len(seen)<=32,"global dependency bound")
+        nodes=globals[name]
+        if len(nodes)!=1:continue
+        node=nodes[0]
+        keys={n.value for n in ast.walk(node) if isinstance(n,ast.Constant) and isinstance(n.value,str) and n.value in SAFE}
+        print("ENV helper referenced global AST "+type(node).__name__+" allowlisted key mentions "+(",".join(sorted(keys)) or "none"),flush=True)
+        try:value=ast.literal_eval(node)
+        except (ValueError,TypeError):value=None
+        if isinstance(value,(tuple,list,set)) and all(isinstance(x,str) for x in value):
+            print("ENV helper literal sequence keys "+(",".join(sorted(set(value)&SAFE)) or "none")+" other count "+str(len(set(value)-SAFE)),flush=True)
+        if isinstance(value,dict) and all(isinstance(x,str) for x in value):
+            print("ENV helper literal dict keys "+(",".join(sorted(set(value)&SAFE)) or "none")+" other count "+str(len(set(value)-SAFE)),flush=True)
+        todo.extend(sorted({n.id for n in ast.walk(node) if isinstance(n,ast.Name) and isinstance(n.ctx,ast.Load)}&set(globals)-seen))
+    print("HOLD static global key inventory is not actual process environment or proof of import causality",flush=True)
     print("PASS exact GPU environment helper source located; no runtime environment or import execution observed",flush=True)
