@@ -1,0 +1,25 @@
+name: P6 Step 139 public pinned LTX import inventory
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/p6-step139-public-import-inventory.yml'
+      - 'ops/step139_public_import_inventory.py'
+permissions:
+  contents: read
+jobs:
+  inventory:
+    if: github.repository_id == '1519147340' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: Lightricks/LTX-2
+          ref: c3a7efb18256cba2d76cc32f5b47811d7c9ad642
+          path: upstream-ltx
+          persist-credentials: false
+      - run: python3 -B ops/step139_public_import_inventory.py
