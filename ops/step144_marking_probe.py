@@ -110,7 +110,7 @@ def child(index):
     if len(raw)>2048:raise RuntimeError("record bound")
     os.write(saved,raw);os.close(saved)
 def bounded_probe(index,source):
-    p=subprocess.Popen([sys.executable,"-I","-c",source,str(index)],stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,start_new_session=True,close_fds=True)
+    p=subprocess.Popen([sys.executable,"-I","-B","-c",source,str(index)],stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,start_new_session=True,close_fds=True)
     # -I ignores PYTHONPATH; restore the exact pinned source roots inside the
     # child only, from the inherited reviewed environment, before imports.
     try:
