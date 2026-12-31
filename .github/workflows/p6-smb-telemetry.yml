@@ -1,0 +1,79 @@
+name: P6 SMB storage-side historical telemetry
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/p6-smb-telemetry.yml'
+permissions: {}
+concurrency:
+  group: p6-azure-readonly
+  cancel-in-progress: false
+jobs:
+  audit:
+    if: github.repository_id == '1519147340' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    permissions:
+      id-token: write
+    steps:
+      - uses: azure/login@a457da9ea143d694b1b9c7c869ebb04ebe844ef5
+        with:
+          client-id: ${{ secrets.P6_AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.P6_AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.P6_AZURE_SUBSCRIPTION_ID }}
+      - name: Compare storage service telemetry during the accepted CPU and failed GPU
+        env:
+          SUB: ${{ secrets.P6_AZURE_SUBSCRIPTION_ID }}
+          TENANT: ${{ secrets.P6_AZURE_TENANT_ID }}
+          AZURE_CORE_OUTPUT: none
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json,os,subprocess,math
+          from urllib.parse import urlencode
+          def read(args):
+              p=subprocess.run(["az",*args,"--only-show-errors","-o","json"],capture_output=True,text=True,timeout=40)
+              if p.returncode:return None
+              try:return json.loads(p.stdout)
+              except ValueError:return None
+          sub=os.environ["SUB"];a=read(["account","show"])
+          if not a or sub!="693b87c2-606b-4cd5-8ebb-3b8f36a1a9ad" or a.get("id")!=sub or a.get("tenantId")!=os.environ["TENANT"] or a.get("state")!="Enabled":raise SystemExit("BLOCKED subscription")
+          base="/subscriptions/"+sub+"/resourceGroups/mkety-shared-prod-rg/providers/Microsoft.Storage/storageAccounts/"
+          def rest(path,args):
+              return read(["rest","--method","get","--url","https://management.azure.com"+path+"?"+urlencode(args),"--subscription",sub])
+          for label,account in (("model","mketymodelsprod"),("attempt","mketyattemptsprod")):
+              scope=base+account+"/fileServices/default"
+              diag=rest(scope+"/providers/Microsoft.Insights/diagnosticSettings",{"api-version":"2021-05-01-preview"})
+              if diag is None:print("STORAGELOG "+label+" diagnostic metadata unavailable",flush=True)
+              else:
+                  enabled=sum(bool(y.get("enabled")) for x in diag.get("value",[]) for y in x.get("properties",{}).get("logs",[]))
+                  print("STORAGELOG "+label+" enabled log category entries "+str(enabled)+"; no new logging enabled",flush=True)
+              for window,times in (("CPU-seed","2026-12-31T09:26:00Z/2026-12-31T09:30:00Z"),("GPU-failure","2026-12-31T10:44:00Z/2026-12-31T10:51:00Z")):
+                  common={"api-version":"2023-10-01","timespan":times,"interval":"PT1M","metricnamespace":"Microsoft.Storage/storageAccounts/fileServices","ValidateDimensions":"true"}
+                  d=rest(scope+"/providers/Microsoft.Insights/metrics",common|{"metricnames":"Transactions","aggregation":"Total","$filter":"ResponseType eq '*'"})
+                  if not d or len(d.get("value",[]))!=1:print("METRIC "+label+" "+window+" transactions unavailable",flush=True)
+                  else:
+                      v=d["value"][0]
+                      if v.get("name",{}).get("value")!="Transactions" or v.get("errorCode") not in (None,"Success"):print("METRIC "+label+" "+window+" transactions query incomplete",flush=True)
+                      else:
+                          buckets={};samples=0
+                          allowed={"Success","SuccessWithThrottling","AuthenticationError","AuthorizationError","NetworkError","ClientOtherError","ClientOtherErrors","ClientTimeoutError","ServerTimeoutError","ServerBusyError","ServerOtherError"}
+                          for series in v.get("timeseries",[]):
+                              dims={x.get("name",{}).get("value"):x.get("value") for x in series.get("metadatavalues",[])}
+                              key=dims.get("ResponseType");key=key if key in allowed else "Other"
+                              for pt in series.get("data",[]):
+                                  n=pt.get("total")
+                                  if type(n) in (int,float) and math.isfinite(n) and n>=0:
+                                      samples+=1;buckets[key]=buckets.get(key,0)+n
+                          print("METRIC "+label+" "+window+" transaction samples "+str(samples)+" classified counts "+json.dumps(buckets,sort_keys=True,separators=(",",":")),flush=True)
+                  d=rest(scope+"/providers/Microsoft.Insights/metrics",common|{"metricnames":"SuccessE2ELatency,SuccessServerLatency","aggregation":"Average"})
+                  if not d:print("METRIC "+label+" "+window+" latency unavailable",flush=True);continue
+                  for v in d.get("value",[]):
+                      name=v.get("name",{}).get("value")
+                      if name not in {"SuccessE2ELatency","SuccessServerLatency"} or v.get("errorCode") not in (None,"Success"):continue
+                      values=[x["average"] for y in v.get("timeseries",[]) for x in y.get("data",[]) if type(x.get("average")) in (int,float) and math.isfinite(x["average"]) and x["average"]>=0]
+                      print("METRIC "+label+" "+window+" "+name+" minute samples "+str(len(values))+" max minute average ms "+(str(round(max(values),3)) if values else "unavailable"),flush=True)
+          print("HOLD service-wide time-correlated observations only; no per-execution attribution or proof of absence of host-side failure",flush=True)
+          print("PASS no new storage logs, writes, roles or GPU dispatch",flush=True)
+          PY
