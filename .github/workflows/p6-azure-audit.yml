@@ -1,0 +1,49 @@
+name: P6 Azure read-only connection audit
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/p6-azure-audit.yml'
+permissions: {}
+concurrency:
+  group: p6-azure-readonly
+  cancel-in-progress: false
+jobs:
+  audit:
+    if: github.ref_name == github.event.repository.default_branch && github.event.repository.private == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      id-token: write
+      contents: read
+    env:
+      EXPECTED_SUB: 693b87c2-606b-4cd5-8ebb-3b8f36a1a9ad
+      CONFIG_SUB: ${{ vars.P6_AZURE_SUBSCRIPTION_ID }}
+      EXPECTED_TENANT: ${{ vars.P6_AZURE_TENANT_ID }}
+      AZURE_CORE_OUTPUT: none
+    steps:
+      - name: Verify configuration before authentication
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$CONFIG_SUB" = "$EXPECTED_SUB"
+          test -n "$EXPECTED_TENANT"
+      - name: Authenticate with Azure OIDC
+        uses: azure/login@a457da9ea143d694b1b9c7c869ebb04ebe844ef5 # v2.3.0
+        with:
+          client-id: ${{ vars.P6_AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.P6_AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.P6_AZURE_SUBSCRIPTION_ID }}
+      - name: Read-only subscription and resource checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(az account show --query id -o tsv)" = "$EXPECTED_SUB"
+          test "$(az account show --query tenantId -o tsv)" = "$EXPECTED_TENANT"
+          test "$(az account show --query state -o tsv)" = Enabled
+          az group show --subscription "$EXPECTED_SUB" --name mkety-shared-prod-rg -o none
+          n=$(az resource list --subscription "$EXPECTED_SUB" --query 'length(@)' -o tsv)
+          [[ "$n" =~ ^[0-9]+$ ]] && (( n > 0 ))
+          echo 'PASS OIDC authentication and exact subscription'
+          echo 'PASS existing resource group and read-only resource inventory'
+          echo 'No Azure resource writes or GPU dispatch attempted'
