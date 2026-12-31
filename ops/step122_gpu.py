@@ -23,7 +23,7 @@ def live(expected):
     b.alias(cm,"/approval","ltx-synthetic-approval",NEW+"/approval")
     b.alias(cm,"/work","ltx-attempts",NEW+"/work")
     ch=g.hist(g.CPU,10,10);gh=g.hist(g.GPU,6,1)
-    seed=[x for x in ch if g.payload(g.container(x))==CPU_MAIN]
+    seed=[x for x in ch if name(x)=="mkety-ltx-mount-probe-dj49b3p"]
     need(len(seed)==1 and g.payload(g.container(seed[0]))==CPU_MAIN,"exact tenth CPU execution")
     need({name(x) for x in gh}=={"mkety-ltx-synthetic-a100-v1-"+z for z in ("775mdnz","qi91p66","bbcng8k","28of2l7","26coree","4r91944")},"prior GPU history")
     need(g.payload(dc)==expected and dc.get("image")==g.IMAGE and dc.get("command")==["python","-u","-c"],"GPU payload/image")
