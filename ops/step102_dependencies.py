@@ -119,6 +119,26 @@ def main():
         print("IMPORT observed "+("ltx_pipelines.distilled" if p.endswith("/distilled.py") else "package-init")+" allowlisted roots "+(",".join(safe) or "none")+" other count "+str(len(imports-MODULES)),flush=True)
     from step104_smoke_compare import inspect_smoke
     inspect_smoke(sources["opt/mkety-ltx/benchmark_runtime.py"],r)
+    # Inspect the exact deployed isolation function's dependencies without
+    # exposing source. This is for reuse in a separately authorized CPU test.
+    outer=ast.parse(cs[0]["args"][0])
+    children=[x.value for x in ast.walk(outer) if isinstance(x,ast.Constant) and isinstance(x.value,str) and "def restrict_local():" in x.value]
+    need(len(children)==1,"exact nested restriction child")
+    child=ast.parse(children[0]);fn=[x for x in child.body if isinstance(x,ast.FunctionDef) and x.name=="restrict_local"]
+    need(len(fn)==1,"exact isolation function")
+    fixed={"os","sys","ctypes","errno","socket","resource","stat","Path","subprocess","json","hashlib","time","torch","fcntl","platform","struct","signal"}
+    imports=set()
+    for n in child.body:
+        if isinstance(n,ast.Import):imports.update(x.name for x in n.names)
+        if isinstance(n,ast.ImportFrom) and n.module:imports.add(n.module)
+    import symtable
+    table=symtable.symtable(children[0],"<reviewed-isolation-child>","exec")
+    subs=[x for x in table.get_children() if x.get_name()=="restrict_local"];need(len(subs)==1,"isolation symbols")
+    names={x.get_name() for x in subs[0].get_symbols() if x.is_global() and x.is_referenced()}
+    print("ISOLATION existing child imported allowlisted modules "+",".join(sorted(imports&fixed))+" other count "+str(len(imports-fixed)),flush=True)
+    print("ISOLATION function external allowlisted names "+",".join(sorted(names&fixed))+" other count "+str(len(names-fixed)),flush=True)
+    print("ISOLATION function AST sha256 "+hashlib.sha256(ast.dump(fn[0],include_attributes=False).encode()).hexdigest(),flush=True)
+    print("HOLD preserve exact existing restriction AST in proposed CPU-only import bootstrap; CPU live compatibility not established",flush=True)
     print("HOLD static metadata cannot identify exact ImportError symbol, verify binary ABI, or prove installed packages in unscanned layers",flush=True)
     print("PASS dependency audit completed without image execution, installs, GPU or new permission",flush=True)
 if __name__=="__main__":
