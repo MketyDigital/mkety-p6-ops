@@ -1,0 +1,102 @@
+"""Read-only result collector for owner-approved one-time CPU import probe.
+No replay or mutation. Only fixed validated metadata is published.
+"""
+import json,os,re,time,urllib.request
+from datetime import datetime,timedelta,timezone
+import step90_gpu as g
+import step104_cpu_preview as p
+import step104_import_probe as i
+EXEC="mkety-ltx-marking-loader-lqvh3u1"
+OVERRIDE="8b4089fca277497c03367aec42017258985c7e7b10f9c82b339de3cb9592d272"
+need=g.require
+def name(x):return x.get("name","").rsplit("/",1)[-1]
+def ts(v):return datetime.fromisoformat(v.replace("Z","+00:00"))
+def main():
+    a=g.cli(["account","show"]);need(a.get("id")==g.SUB==os.environ["SUB"] and a.get("tenantId")==os.environ["TENANT"] and a.get("state")=="Enabled","subscription")
+    c=g.arm_get(g.CPU);gpu=g.arm_get(g.GPU);loader=p.get(p.PROBE)
+    need(g.payload(g.container(c))==p.CPU_SHA and g.payload(g.container(gpu))==p.GPU_SHA and g.payload(g.container(loader))==p.PROBE_SHA,"original job templates unchanged")
+    g.hist(g.CPU,9,9);g.hist(g.GPU,6,1)
+    src=p.make_source(gpu);lc=g.container(loader)
+    override={"containers":[{"name":lc["name"],"image":g.IMAGE,"resources":{"cpu":2,"memory":"4Gi"},"command":["python","-B","-u","-c"],"args":[src],"env":[]}],"initContainers":[]}
+    need(g.digest(override)==OVERRIDE,"reviewed override")
+    deadline=time.monotonic()+650
+    while True:
+        h=p.get(p.PROBE+"/executions",g.EXAPI);rows=h.get("value",[])
+        need(not h.get("nextLink") and len(rows) in (10,11),"CPU loader history")
+        hits=[x for x in rows if name(x)==EXEC]
+        if len(rows)==11:
+            need(len(hits)==1 and all(g.prop(x).get("status") in ("Succeeded","Failed","Stopped","Canceled","Cancelled") for x in rows if name(x)!=EXEC),"exact new CPU execution")
+            n=hits[0];cc=g.container(n);r=cc.get("resources",{})
+            need(g.payload(cc)==g.payload(override["containers"][0]) and cc.get("image")==g.IMAGE and r.get("cpu")==2 and r.get("memory")=="4Gi" and not r.get("gpu"),"execution payload and resources")
+            status=g.prop(n).get("status")
+            if status in ("Succeeded","Failed","Stopped","Canceled","Cancelled"):break
+        need(time.monotonic()<deadline,"CPU not terminal; requery only")
+        time.sleep(15)
+    print("EXECUTION "+EXEC+" "+status,flush=True)
+    print("PASS exact CPU-only override and eleven loader histories; original CPU/GPU templates unchanged",flush=True)
+    st=ts(g.prop(n)["startTime"]);en=ts(g.prop(n)["endTime"]) if g.prop(n).get("endTime") else st+timedelta(minutes=12)
+    need(st>=ts("2026-12-31T19:39:00Z"),"execution time")
+    print("TIME start "+st.isoformat()+" end "+(en.isoformat() if g.prop(n).get("endTime") else "unreported"),flush=True)
+    token=g.cli(["account","get-access-token","--resource","https://api.loganalytics.io","--subscription",g.SUB]).get("accessToken")
+    need(isinstance(token,str) and bool(token),"log token")
+    opener=urllib.request.build_opener(g.NoRedirect())
+    window=" | where TimeGenerated between (datetime("+(st-timedelta(minutes=5)).isoformat()+") .. datetime("+(en+timedelta(minutes=30)).isoformat()+")) | extend Metadata=tostring(pack_all()) | where Metadata matches regex @'(^|[^a-zA-Z0-9-])"+EXEC+"($|[^a-zA-Z0-9]|-)'"
+    def query(q,cols):
+        req=urllib.request.Request("https://api.loganalytics.azure.com/v1"+g.ENV+"/query",method="POST",headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"},data=json.dumps({"query":q}).encode())
+        try:
+            with opener.open(req,timeout=35) as resp:
+                raw=resp.read(1000001);need(len(raw)<=1000000,"log response bound");d=json.loads(raw)
+        except (OSError,ValueError):return None
+        tables=d.get("tables",[])
+        if d.get("error") or len(tables)!=1 or [x.get("name") for x in tables[0].get("columns",[])]!=cols:return None
+        rr=tables[0].get("rows",[])
+        need(len(rr)<=100 and all(len(x)==len(cols) for x in rr),"log rows")
+        return rr
+    cols=["Linked","Started","Exited","MountFailure","OOM","Exit1"]
+    sysrows=query("ContainerAppSystemLogs"+window+" | summarize Linked=count(), Started=countif(Metadata contains 'ContainerStarted' or Metadata contains 'Successfully started container'), Exited=countif(Metadata contains 'ProcessExited'), MountFailure=countif(Metadata contains 'VolumeMountFailure' or Metadata contains 'AzAuthenticatorLib'), OOM=countif(Metadata contains 'OOMKilled'), Exit1=countif(Metadata contains 'exit code 1')",cols)
+    if sysrows is not None and len(sysrows)==1 and all(type(v) is int and v>=0 for v in sysrows[0]):print("SYSTEM "+json.dumps(dict(zip(cols,sysrows[0])),separators=(",",":")),flush=True)
+    messages=None
+    for table in ("ContainerAppConsoleLogs","ContainerAppConsoleLogs_CL"):
+        rr=query(table+window+" | extend Message=tostring(column_ifexists('Log',column_ifexists('Log_s',''))) | project Message | take 101",["Message"])
+        if rr is not None:
+            need(all(isinstance(x[0],str) and len(x[0])<=16000 for x in rr),"console bounds")
+            print("CONSOLE "+table+" linked "+str(len(rr)),flush=True)
+            if rr and messages is None:messages=[x[0] for x in rr]
+        else:print("CONSOLE "+table+" unavailable",flush=True)
+    need(messages is not None and len(messages)>0,"linked console not yet available; requery only")
+    isolated=messages.count("PASS CPU IMPORT PROBE ISOLATION")
+    blocked=messages.count("BLOCKED CPU IMPORT PROBE; NO RAW DATA")
+    print("ISOLATION markers "+str(isolated)+" blocked "+str(blocked),flush=True)
+    seen={};versions=None;process_failed=set();summary=[]
+    for msg in messages:
+        if msg.startswith("IMPORT_PROBE "):
+            try:v=json.loads(msg[len("IMPORT_PROBE "):])
+            except ValueError:raise SystemExit("BLOCKED invalid probe JSON") from None
+            need(isinstance(v,dict),"probe object")
+            if set(v)=={"versions"}:
+                vv=v["versions"]
+                need(versions is None and isinstance(vv,dict) and set(vv)==set(i.DISTS) and all(isinstance(x,str) and (x in ("not-found","unavailable") or i.VERSION.fullmatch(x)) for x in vv.values()),"version metadata")
+                versions=vv;print("VERSIONS "+json.dumps(vv,sort_keys=True,separators=(",",":")),flush=True);continue
+            need(set(v)=={"target","status","error","symbolIndex","elapsedMs"} and type(v["target"]) is int and 0<=v["target"]<len(i.TARGETS) and v["target"] not in seen and v["status"] in ("passed","failed") and type(v["elapsedMs"]) is int and 0<=v["elapsedMs"]<=30000,"probe metadata")
+            idx=v["target"];err=v["error"];symbol=v["symbolIndex"]
+            if v["status"]=="passed":need(err is None and symbol is None,"passed probe")
+            else:
+                need(isinstance(err,dict) and set(err)=={"kind","dependency"} and err["kind"] in i.KINDS|{"other"} and err["dependency"] in i.ROOTS|{"unknown"} and (symbol is None or type(symbol) is int and 0<=symbol<len(i.TARGETS[idx][1])),"failed probe")
+            seen[idx]=v
+            print("IMPORT "+i.TARGETS[idx][0]+" "+json.dumps(v,sort_keys=True,separators=(",",":")),flush=True)
+        elif re.fullmatch(r"PROBE PROCESS FAILED (-1|[0-9]{1,2})",msg):
+            idx=int(msg.rsplit(" ",1)[-1]);need(-1<=idx<len(i.TARGETS) and idx not in process_failed,"process failure index")
+            process_failed.add(idx);print("PROCESS FAILED "+str(idx),flush=True)
+        elif re.fullmatch(r"PASS CPU IMPORT PROBE COLLECTION failures=[0-9]{1,2}",msg):summary.append(int(msg.split("=")[1]))
+        elif msg.startswith("Traceback") or "AssertionError" in msg:
+            # Only counts, not raw traceback/path or assertion values.
+            pass
+    need(not (set(seen)&process_failed),"conflicting probe records")
+    print("RESULT passed="+str(sum(x["status"]=="passed" for x in seen.values()))+" failed="+str(sum(x["status"]=="failed" for x in seen.values()))+" processFailed="+str(len(process_failed))+" of "+str(len(i.TARGETS)),flush=True)
+    need(isolated==1 and blocked==0 and len(summary)==1 and set(seen)|{x for x in process_failed if x>=0}==set(range(len(i.TARGETS))) and (versions is not None)!=(-1 in process_failed),"incomplete diagnostic evidence; requery only")
+    failures=sum(x["status"]=="failed" for x in seen.values())+len(process_failed)
+    need(summary==[failures] and status==("Failed" if failures else "Succeeded"),"terminal outcome consistency")
+    print("PASS complete CPU import evidence collected; no inference or GPU acceptance",flush=True)
+if __name__=="__main__":
+    try:main()
+    except (KeyError,ValueError,TypeError):raise SystemExit("BLOCKED unexpected result shape; no replay") from None
