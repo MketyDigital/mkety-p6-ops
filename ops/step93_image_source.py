@@ -130,6 +130,109 @@ def facts(label,data):
     if label=="benchmark":
         need(any(isinstance(x,ast.FunctionDef) and x.name=="synthetic_a100" for x in tree.body),"synthetic entrypoint missing")
     return tree
+def inspect_contract(found):
+    b=found["opt/mkety-ltx/benchmark_runtime.py"];r=found["opt/mkety-ltx/runner.py"]
+    need(hashlib.sha256(b).hexdigest()=="1673ebf5bfc38e2b3664a9419a14ebed69c4da6c49df91051b3e4c30c2cfac64" and hashlib.sha256(r).hexdigest()=="d2d042585f3983b6aeaa108a130874978316e520e4a57b6353211856ebbac15b","recovered source hashes drift")
+    bt,rt=ast.parse(b),ast.parse(r)
+    bf={x.name:x for x in bt.body if isinstance(x,ast.FunctionDef)}
+    rf={x.name:x for x in rt.body if isinstance(x,ast.FunctionDef)}
+    synth=bf["synthetic_a100"];execute=rf["execute"]
+    params=[x.arg for x in execute.args.posonlyargs+execute.args.args]
+    optional=len(execute.args.defaults)
+    calls=[x for x in ast.walk(synth) if isinstance(x,ast.Call) and call_name(x.func).rsplit(".",1)[-1]=="execute"]
+    need(len(calls)==1,"unique runner execute call")
+    call=calls[0]
+    kwargs=[x.arg for x in call.keywords]
+    need(None not in kwargs and not any(isinstance(x,ast.Starred) for x in call.args),"opaque execute signature")
+    supplied=set(params[:len(call.args)])|set(kwargs)
+    require_args=set(params[:len(params)-optional])
+    need(len(call.args)<=len(params) and set(kwargs)<=set(params) and len(supplied)==len(call.args)+len(kwargs) and require_args<=supplied,"synthetic execute argument contract mismatch")
+    print("PASS synthetic entrypoint and runner execute signature compatible",flush=True)
+    dumps=[x for x in ast.walk(synth) if isinstance(x,ast.Call) and call_name(x.func)=="json.dump"]
+    need(len(dumps)==1 and dumps[0].lineno<call.lineno,"request persistence sequence")
+    print("PASS request write precedes runner invocation; no inference implied by request file",flush=True)
+    callback=params[-1] if len(params)==3 else None
+    bound=dict(zip(params,call.args))|{x.arg:x.value for x in call.keywords}
+    target=bound.get(callback)
+    callback_name=call_name(target) if target is not None else ""
+    print("CONTRACT synthetic cache callback supplied "+str(bool(callback and target is not None)),flush=True)
+    if callback_name in bf:
+        f=bf[callback_name]
+        callback_calls=[x for x in ast.walk(execute) if isinstance(x,ast.Call) and call_name(x.func)==callback]
+        need(len(callback_calls)==1,"unique cache callback invocation")
+        n=len(f.args.posonlyargs+f.args.args);cc=callback_calls[0];required=n-len(f.args.defaults)
+        need(not cc.keywords and required<=len(cc.args)<=n,"cache callback call shape mismatch")
+        print("PASS supplied cache callback resolves to in-image function with compatible arity",flush=True)
+        hashes=sum(isinstance(x,ast.Call) and call_name(x.func).rsplit(".",1)[-1] in ("digest","file_digest","sha256") for x in ast.walk(f))
+        print("CACHE callback source lines "+str(f.lineno)+"-"+str(f.end_lineno)+" hash-like calls "+str(hashes)+"; not a throughput measurement",flush=True)
+    else:
+        print("CACHE callback indirect or unresolved; no claim of verified fast path",flush=True)
+    # Reconstruct the fixed request without evaluating or importing any image source.
+    approval={"schema":"mkety-ltx-synthetic-benchmark-v1","inventorySha256":"cbca52508b05b95fe99fefa0af51e891c45319b7952acdcd12491490ab7a971a","attemptKey":"capability:95c561da45731ffc6dbd56916dbcc31f2de9728be4b2ab809d7af612dde77a8a","allowSyntheticA100":True}
+    def literal_globals(tree):
+        result={}
+        for node in tree.body:
+            if isinstance(node,ast.Assign):
+                try:v=ast.literal_eval(node.value)
+                except (ValueError,TypeError):continue
+                for name in node.targets:
+                    if isinstance(name,ast.Name) and isinstance(v,(str,int,float,bool,dict,list,tuple,set,type(None))):result[name.id]=v
+        return result
+    bg=literal_globals(bt);rg=literal_globals(rt)
+    class Unresolved(Exception):pass
+    def val(node,values,depth=0):
+        if depth>20:raise Unresolved()
+        def v(x):return val(x,values,depth+1)
+        if isinstance(node,ast.Constant) and isinstance(node.value,(str,int,float,bool,type(None))):return node.value
+        if isinstance(node,ast.Name) and node.id in values:return values[node.id]
+        if isinstance(node,ast.Attribute) and isinstance(node.value,ast.Name) and node.attr in rg and node.value.id in ("runner","r"):return rg[node.attr]
+        if isinstance(node,ast.Dict) and all(k is not None for k in node.keys):return {v(k):v(x) for k,x in zip(node.keys,node.values)}
+        if isinstance(node,(ast.Tuple,ast.List)):return tuple(v(x) for x in node.elts) if isinstance(node,ast.Tuple) else [v(x) for x in node.elts]
+        if isinstance(node,ast.Subscript):
+            a=v(node.value);k=v(node.slice)
+            if isinstance(a,(dict,list,tuple,str)) and isinstance(k,(str,int)):return a[k]
+        if isinstance(node,ast.BinOp) and isinstance(node.op,ast.Add):
+            a,b=v(node.left),v(node.right)
+            if isinstance(a,str) and isinstance(b,str) and len(a)+len(b)<=16000:return a+b
+        raise Unresolved()
+    # Bind only assignments explicitly reading the fixed benchmark approval or
+    # building literal values. No function calls or source execution.
+    vals=dict(bg)
+    assignments=sorted((x for x in ast.walk(synth) if isinstance(x,(ast.Assign,ast.AnnAssign)) and x.lineno<dumps[0].lineno),key=lambda x:x.lineno)
+    for x in assignments:
+        names=x.targets if isinstance(x,ast.Assign) else [x.target]
+        if x.value is None:continue
+        try:
+            if isinstance(x.value,ast.Call) and any(isinstance(k,ast.Constant) and k.value=="benchmark.json" for k in ast.walk(x.value)):value=approval
+            else:value=val(x.value,vals)
+        except (Unresolved,KeyError,TypeError,IndexError):continue
+        for n in names:
+            if isinstance(n,ast.Name):vals[n.id]=value
+    try:
+        request=val(dumps[0].args[0],vals)
+    except (Unresolved,KeyError,TypeError,IndexError):
+        print("CONTRACT fixed request expression not statically resolved; no request reconstruction claim",flush=True);return
+    need(isinstance(request,dict),"fixed request object")
+    fieldnames={"model","codeRevision","weightsManifestSha256","attemptKey","mode","prompt","durationMs","aspectRatio","maxExecutionSeconds","source","resolution"}
+    need(set(request)<=fieldnames,"unexpected request fields")
+    opts={}
+    for kw in dumps[0].keywords:
+        if kw.arg not in ("separators","sort_keys","ensure_ascii"):raise SystemExit("BLOCKED unsupported fixture serializer option")
+        opts[kw.arg]=val(kw.value,vals)
+    raw=json.dumps(request,**opts).encode("utf-8")
+    expected_hash="10b01cd49961b80e867cb6ad7bdb61d898e5046b705880ca371ee97af977647b"
+    need(len(raw)==510 and hashlib.sha256(raw).hexdigest()==expected_hash,"reconstructed request does not match persisted bytes")
+    print("PASS reconstructed fixed request matches observed 510-byte SHA256; no request contents emitted",flush=True)
+    fields=fieldnames-{"resolution"}
+    need(set(request) in (fields,fieldnames) and request["model"]=="LTX-2.5" and request["codeRevision"]==rg.get("CODE_REVISION") and request["attemptKey"]==approval["attemptKey"] and request["weightsManifestSha256"]==approval["inventorySha256"],"fixed request identity")
+    need(request["mode"]=="text" and request["source"] is None and request["aspectRatio"] in ("16:9","9:16","1:1") and request.get("resolution") in (None,"720p","1080p") and isinstance(request["prompt"],str) and 1<=len(request["prompt"].strip())<=4000 and "\0" not in request["prompt"],"fixed request mode or prompt contract")
+    duration=request["durationMs"];limit=request["maxExecutionSeconds"]
+    need(type(duration) is int and 1000<=duration<=30000 and type(limit) is int and 1<=limit<=480,"fixed duration/bound")
+    frames=8*round((duration*24/1000-1)/8)+1
+    need(abs(frames*1000/24-duration)<=50,"temporal grid mismatch")
+    print("PASS fixed request fields, model/attempt binding, temporal grid and execution bound; static checks only",flush=True)
+    print("CONTRACT fixture duration ms "+str(duration)+" frames "+str(frames)+" runner limit seconds "+str(limit)+" resolution "+str(request.get("resolution","legacy")),flush=True)
+
 def main():
     a=az(["account","show"])
     need(a and os.environ["SUB"]==SUB and a.get("id")==SUB and a.get("tenantId")==os.environ["TENANT"] and a.get("state")=="Enabled","subscription")
@@ -176,6 +279,7 @@ def main():
     print("REGISTRY verified layer bytes "+str(total)+" source files "+str(len(found)),flush=True)
     for target,data in found.items():facts(TARGETS[target],data)
     need(set(found)==set(TARGETS),"both exact runtime source files not recovered within bound")
+    inspect_contract(found)
     print("PASS bounded pinned-image static source analysis; no image execution, GPU, raw source or permission changes",flush=True)
 if __name__=="__main__":
     try:main()
