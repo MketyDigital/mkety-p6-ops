@@ -370,6 +370,8 @@ def main():
     for target,data in found.items():facts(TARGETS[target],data)
     need(set(found)==set(TARGETS),"both exact runtime source files not recovered within bound")
     inspect_contract(found)
+    from step95_integration import inspect_integration
+    inspect_integration(found)
     print("PASS bounded pinned-image static source analysis; no image execution, GPU, raw source or permission changes",flush=True)
 if __name__=="__main__":
     try:main()
