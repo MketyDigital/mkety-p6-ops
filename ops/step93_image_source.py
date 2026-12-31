@@ -198,6 +198,10 @@ def inspect_contract(found):
                     if isinstance(name,ast.Name) and isinstance(v,(str,int,float,bool,dict,list,tuple,set,type(None))):result[name.id]=v
         return result
     bg=literal_globals(bt);rg=literal_globals(rt)
+    for node in ast.walk(bt):
+        if isinstance(node,ast.ImportFrom) and node.module=="runner":
+            for alias in node.names:
+                if alias.name in ("CODE_REVISION",) and alias.name in rg:bg[alias.asname or alias.name]=rg[alias.name]
     class Unresolved(Exception):pass
     # A tiny AST evaluator, not eval/exec/import of the image. All filesystem
     # and function behavior below is simulated for the known synthetic fixture.
@@ -244,6 +248,7 @@ def inspect_contract(found):
                 if a==virtual_approval and node.func.attr=="read_text" and not args and set(kw)<={"encoding"}:return approval_text
                 if isinstance(a,dict) and node.func.attr=="get" and 1<=len(args)<=2 and not kw:return a.get(*args)
             if n=="dict" and len(args)<=1 and (not args or isinstance(args[0],dict)):return dict(*args,**kw)
+            if n=="str" and len(args)==1 and not kw and isinstance(args[0],(str,int)):return str(args[0])
             if n in bf:
                 fn=bf[n]
                 # Interpret only straight-line pure helpers with local assignments
@@ -309,7 +314,27 @@ def inspect_contract(found):
             builder=bf.get(call_name(ret[0].value.func))
             need(builder is not None and builder.lineno==91 and builder.end_lineno==96,"fixture builder identity")
             local=dict(bg);local[reader[0].targets[0].id]=approval.copy()
-            request=val(ret[0].value,local)
+            try:request=val(ret[0].value,local)
+            except (Unresolved,KeyError,TypeError,IndexError):
+                # Diagnose exact field-expression shapes, never their private
+                # literal values. The builder is known and hash-pinned.
+                call=ret[0].value
+                print("FIXTURE projection argument AST "+",".join(type(x).__name__ for x in call.args),flush=True)
+                try:
+                    args=[val(x,local) for x in call.args]
+                    print("FIXTURE projection argument types "+",".join(type(x).__name__ for x in args),flush=True)
+                    binding=signature(builder).bind(*args)
+                    vv=dict(bg)|dict(binding.arguments)
+                    fields=[n.value for n in builder.body if isinstance(n,ast.Return) and isinstance(n.value,ast.Dict)]
+                    need(len(fields)==1,"fixture return dict")
+                    allowed={"model","codeRevision","weightsManifestSha256","attemptKey","mode","prompt","durationMs","aspectRatio","maxExecutionSeconds","source","resolution"}
+                    for k,x in zip(fields[0].keys,fields[0].values):
+                        key=k.value if isinstance(k,ast.Constant) and isinstance(k.value,str) and k.value in allowed else "other"
+                        try:val(x,vv);ok=True
+                        except (Unresolved,KeyError,TypeError,IndexError):ok=False
+                        print("FIXTURE field "+key+" AST "+type(x).__name__+" resolved "+str(ok),flush=True)
+                except (Unresolved,KeyError,TypeError,IndexError):pass
+                raise Unresolved()
             print("CONTRACT projected request using fixed approval data; no live guard evaluated",flush=True)
     except (Unresolved,KeyError,TypeError,IndexError):
         expr=dumps[0].args[0]
