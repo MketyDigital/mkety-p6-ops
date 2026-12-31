@@ -1,0 +1,198 @@
+name: P6 SMB end-to-end configuration and performance audit
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/p6-smb-deep-audit.yml'
+permissions: {}
+concurrency:
+  group: p6-azure-readonly
+  cancel-in-progress: false
+jobs:
+  audit:
+    if: github.repository_id == '1519147340' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      id-token: write
+    steps:
+      - uses: azure/login@a457da9ea143d694b1b9c7c869ebb04ebe844ef5
+        with:
+          client-id: ${{ secrets.P6_AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.P6_AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.P6_AZURE_SUBSCRIPTION_ID }}
+      - name: Check documented SMB prerequisites, network topology and performance settings
+        env:
+          SUB: ${{ secrets.P6_AZURE_SUBSCRIPTION_ID }}
+          TENANT: ${{ secrets.P6_AZURE_TENANT_ID }}
+          AZURE_CORE_OUTPUT: none
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib,json,os,re,subprocess
+          sub=os.environ["SUB"];base="/subscriptions/"+sub
+          rg=base+"/resourceGroups/mkety-shared-prod-rg"
+          env=base+"/resourceGroups/mkety-ai-gpu-rg/providers/Microsoft.App/managedEnvironments/mkety-ltx-isolated-env"
+          cpu=rg+"/providers/Microsoft.App/jobs/mkety-ltx-mount-probe"
+          gpu=rg+"/providers/Microsoft.App/jobs/mkety-ltx-synthetic-a100-v1"
+          pending=[];fail=[]
+          def need(ok,msg):
+              if not ok:raise SystemExit("BLOCKED "+msg)
+          def read(args):
+              p=subprocess.run(["az",*args,"--only-show-errors","-o","json"],capture_output=True,text=True,timeout=40)
+              if p.returncode:return None
+              try:return json.loads(p.stdout)
+              except ValueError:return None
+          def get(path,api):
+              need(isinstance(path,str) and path.lower().startswith(base.lower()+"/") and not any(x in path for x in ("?","#","..","\\","\n","\r")),"unexpected ARM path")
+              return read(["rest","--method","get","--url","https://management.azure.com"+path+"?api-version="+api,"--subscription",sub])
+          def p(d):return (d or {}).get("properties",{})
+          def check(ok,label):
+              if ok:print("PASS "+label,flush=True)
+              else:fail.append(label);print("FAIL "+label,flush=True)
+          def unavailable(label):
+              pending.append(label);print("UNKNOWN "+label,flush=True)
+          a=read(["account","show"])
+          need(a and sub=="693b87c2-606b-4cd5-8ebb-3b8f36a1a9ad" and a.get("id")==sub and a.get("tenantId")==os.environ["TENANT"] and a.get("state")=="Enabled","subscription")
+          e=get(env,"2026-03-02-preview");g=get(gpu,"2026-03-02-preview");c=get(cpu,"2026-03-02-preview")
+          need(e and g and c,"job/environment read")
+          ep=p(e);ei=(e.get("identity") or {}).get("userAssignedIdentities",{})
+          infra=(ep.get("vnetConfiguration") or {}).get("infrastructureSubnetId")
+          check(ep.get("provisioningState")=="Succeeded" and (ep.get("vnetConfiguration") or {}).get("internal") is True and bool(infra),"healthy internal environment with custom subnet")
+          check(len(ei)==2 and all(x.lower().startswith(base.lower()+"/") and "/providers/microsoft.managedidentity/userassignedidentities/" in x.lower() and isinstance(v.get("principalId"),str) for x,v in ei.items()),"two full environment managed identity references")
+          def hist(job,n,s):
+              x=get(job+"/executions","2026-01-01");need(x is not None,"execution list")
+              states=[p(y).get("status") for y in x.get("value",[])]
+              need(not x.get("nextLink") and len(states)==n and states.count("Succeeded")==s and all(z in {"Succeeded","Failed","Stopped","Canceled","Cancelled"} for z in states),"execution history drift")
+          hist(cpu,6,6);hist(gpu,5,1)
+          print("PASS no additional diagnostic executions",flush=True)
+          q=get(env+"/usages","2025-01-01")
+          rr=[x for x in (q or {}).get("value",[]) if "a100" in json.dumps(x.get("name",{})).lower() and "consumption" in json.dumps(x.get("name",{})).lower()]
+          check(q is not None and not q.get("nextLink") and len(rr)==1 and rr[0].get("currentValue")==0,"A100 idle")
+          aliases={}
+          for alias,account,share,mode in (("ltx-models","mketymodelsprod","models","ReadOnly"),("ltx-synthetic-approval","mketyattemptsprod","attempts","ReadOnly"),("ltx-attempts","mketyattemptsprod","attempts","ReadWrite")):
+              d=get(env+"/storages/"+alias,"2026-03-02-preview");f=p(d).get("azureFile",{})
+              check(f.get("accountName")==account and f.get("shareName")==share and f.get("accessMode")==mode and f.get("identity") in ei and not f.get("accountKey") and not f.get("accountKeyVaultProperties"),alias+" protocol/identity/access-mode definition")
+              aliases[alias]=f
+          check(aliases["ltx-models"].get("identity")!=aliases["ltx-attempts"].get("identity") and aliases["ltx-synthetic-approval"].get("identity")==aliases["ltx-attempts"].get("identity"),"separated model and attempt mount principals")
+          subnet=get(infra,"2025-05-01") if isinstance(infra,str) else None
+          if subnet is None:unavailable("environment subnet/NSG/route and DNS visibility")
+          else:
+              sp=p(subnet);delegations=sp.get("delegations",[])
+              check(any(p(x).get("serviceName")=="Microsoft.App/environments" for x in delegations),"ACA subnet delegation")
+              vnet=infra.rsplit("/subnets/",1)[0]
+              vd=get(vnet,"2025-05-01")
+              if vd is None:unavailable("environment VNet DNS configuration")
+              else:print("NETWORK custom DNS configured "+str(bool((p(vd).get("dhcpOptions") or {}).get("dnsServers"))),flush=True)
+              for label,key in (("NSG","networkSecurityGroup"),("route table","routeTable")):
+                  rid=(sp.get(key) or {}).get("id")
+                  if not rid:print("NETWORK no subnet "+label+" attached",flush=True);continue
+                  nd=get(rid,"2025-05-01")
+                  if nd is None:unavailable("subnet "+label+" details");continue
+                  print("NETWORK subnet "+label+" visible; effective host rules not inferred",flush=True)
+                  if label=="NSG":
+                      rules=p(nd).get("securityRules",[])
+                      for port in (445,443):
+                          hits=[]
+                          for rule in rules:
+                              rp=p(rule);ports=rp.get("destinationPortRanges") or [rp.get("destinationPortRange")]
+                              def includes(v):
+                                  if v in ("*",str(port)):return True
+                                  if isinstance(v,str) and re.fullmatch(r"[0-9]+-[0-9]+",v):
+                                      l,h=map(int,v.split("-"));return l<=port<=h
+                                  return False
+                              if rp.get("direction")=="Outbound" and rp.get("protocol") in ("Tcp","*") and any(includes(x) for x in ports):
+                                  hits.append(rp.get("access"))
+                          print("NETWORK explicit outbound "+str(port)+" allow rules "+str(hits.count("Allow"))+" deny rules "+str(hits.count("Deny"))+"; destination/priority evaluation still required",flush=True)
+          def role(scope,principal):
+              d=get(scope+"/providers/Microsoft.Authorization/roleAssignments","2022-04-01")
+              if not d or d.get("nextLink"):return None
+              exact=[p(x) for x in d.get("value",[]) if p(x).get("scope","").lower()==scope.lower() and p(x).get("principalId")==principal]
+              return [x.get("roleDefinitionId","").rsplit("/",1)[-1].lower() for x in exact]
+          for label,account,share,alias in (("model","mketymodelsprod","models","ltx-models"),("attempt","mketyattemptsprod","attempts","ltx-attempts")):
+              scope=rg+"/providers/Microsoft.Storage/storageAccounts/"+account
+              d=get(scope,"2025-06-01");fs=get(scope+"/fileServices/default","2026-04-01") or get(scope+"/fileServices/default","2025-06-01");sh=get(scope+"/fileServices/default/shares/"+share,"2025-06-01")
+              need(d and fs and sh,label+" storage metadata")
+              sp=p(d);fp=p(fs);qp=p(sh)
+              check(sp.get("publicNetworkAccess")=="Disabled" and sp.get("allowSharedKeyAccess") is False and sp.get("supportsHttpsTrafficOnly") is True,label+" private/keyless/HTTPS-required")
+              check(sp.get("azureFilesIdentityBasedAuthentication",{}).get("smbOAuthSettings",{}).get("isSmbOAuthEnabled") is True,label+" SMB OAuth enabled")
+              check(qp.get("enabledProtocols")=="SMB",label+" classic SMB file share")
+              check(d.get("location","").lower().replace(" ","")==e.get("location","").lower().replace(" ",""),label+" same region as GPU")
+              smb=(fp.get("protocolSettings") or {}).get("smb") or {}
+              def settings(key,allowed):
+                  v=smb.get(key)
+                  if v is None or v=="":return None
+                  if not isinstance(v,str):return []
+                  return [x for x in v.split(";") if x in allowed]
+              auth=settings("authenticationMethods",{"Kerberos","NTLMv2"})
+              versions=settings("versions",{"SMB2.1","SMB3.0","SMB3.1.1"})
+              ticket=settings("kerberosTicketEncryption",{"RC4-HMAC","AES-256","AES-128"})
+              cipher=settings("channelEncryption",{"AES-128-CCM","AES-128-GCM","AES-256-GCM"})
+              check(auth is None or "Kerberos" in auth,label+" Kerberos permitted (default or explicit)")
+              check(versions is None or any(x.startswith("SMB3.") for x in versions),label+" SMB3 permitted")
+              if ticket is not None:check("AES-256" in ticket or "AES-128" in ticket,label+" AES Kerberos ticket permitted")
+              if cipher is not None:check(bool(cipher),label+" supported SMB channel cipher")
+              print("SMB "+label+" auth="+("default" if auth is None else ",".join(auth))+" versions="+("default" if versions is None else ",".join(versions))+" ticket="+("default" if ticket is None else ",".join(ticket))+" cipher="+("default" if cipher is None else ",".join(cipher)),flush=True)
+              for key in ("requireEncryptionInTransit","requireSecureTransfer"):
+                  if type(smb.get(key)) is bool:print("SMB "+label+" "+key+"="+str(smb[key]),flush=True)
+              principal=ei.get(aliases[alias].get("identity"),{}).get("principalId")
+              roles=role(scope,principal)
+              if roles is None:unavailable(label+" exact account role visibility")
+              else:
+                  check("a235d3ee-5935-4cfb-8cc5-a3303ad5995e" in roles,label+" exact account-scope SMB MI Admin")
+                  print("ROLE "+label+" direct account role count "+str(len(roles))+"; inherited grants not proven",flush=True)
+              pes=[x for x in sp.get("privateEndpointConnections",[]) if p(x).get("privateLinkServiceConnectionState",{}).get("status")=="Approved"]
+              check(bool(pes),label+" approved private endpoint connection")
+              found=False
+              for pe in pes:
+                  rid=(p(pe).get("privateEndpoint") or {}).get("id")
+                  if not rid:continue
+                  nd=get(rid,"2025-05-01")
+                  if nd is None:continue
+                  np=p(nd)
+                  for conn in np.get("privateLinkServiceConnections",[])+np.get("manualPrivateLinkServiceConnections",[]):
+                      cp=p(conn)
+                      if cp.get("privateLinkServiceId","").lower()==scope.lower() and "file" in cp.get("groupIds",[]) and cp.get("privateLinkServiceConnectionState",{}).get("status")=="Approved":
+                          found=True
+                  if not found:continue
+                  z=get(rid+"/privateDnsZoneGroups","2025-05-01")
+                  if z is None or z.get("nextLink"):unavailable(label+" file private DNS zone-group visibility");continue
+                  zone_ids=[p(conf).get("privateDnsZoneId") for row in z.get("value",[]) for conf in p(row).get("privateDnsZoneConfigs",[])]
+                  zone_ids=[x for x in zone_ids if isinstance(x,str) and x.lower().endswith("/privatelink.file.core.windows.net")]
+                  if not zone_ids:unavailable(label+" expected private DNS zone group");continue
+                  print("PASS "+label+" file private DNS zone group",flush=True)
+                  if isinstance(infra,str):
+                      ok=False
+                      for zid in zone_ids:
+                          links=get(zid+"/virtualNetworkLinks","2024-06-01")
+                          if links is None or links.get("nextLink"):continue
+                          ok=ok or any((p(x).get("virtualNetwork") or {}).get("id","").lower()==infra.rsplit("/subnets/",1)[0].lower() and p(x).get("virtualNetworkLinkState")=="Completed" for x in links.get("value",[]))
+                      if ok:print("PASS "+label+" DNS zone directly linked to environment VNet",flush=True)
+                      else:unavailable(label+" direct DNS VNet link (central resolver possible)")
+              if found:print("PASS "+label+" exact approved file subresource endpoint",flush=True)
+              else:unavailable(label+" private endpoint file subresource details")
+              print("PERF "+label+" storage tier "+str(d.get("sku",{}).get("name"))+" share quota GiB "+str(qp.get("shareQuota"))+" access tier "+(qp.get("accessTier") if qp.get("accessTier") in ("Hot","Cool","TransactionOptimized","Premium") else "not reported"),flush=True)
+              if isinstance(qp.get("provisionedBandwidthMibps"),(int,float)):print("PERF "+label+" provisioned MiB/s "+str(qp["provisionedBandwidthMibps"]),flush=True)
+              if isinstance(qp.get("provisionedIops"),(int,float)):print("PERF "+label+" provisioned IOPS "+str(qp["provisionedIops"]),flush=True)
+          gt=p(g).get("template",{});ct=p(c).get("template",{})
+          gc=gt.get("containers",[]);cc=ct.get("containers",[])
+          need(len(gc)==1 and len(cc)==1,"job container count")
+          def digest(x):
+              return hashlib.sha256(json.dumps({"command":x.get("command") or [],"args":x.get("args") or []},sort_keys=True,separators=(",",":")).encode()).hexdigest()
+          need(digest(gc[0])=="68591776740968195f3adeff226720be8b251fb3ab319a06876b16549363355f" and digest(cc[0])=="bd0269d87eb65e7de59840b32c720d5c843b612ee2aa2f2630dde320c44a8815","pinned job payload drift")
+          for label,t,containers in (("GPU",gt,gc),("CPU",ct,cc)):
+              vv={v["name"]:v for v in t.get("volumes",[])}
+              for m in containers[0].get("volumeMounts",[]):
+                  path=m.get("mountPath");v=vv.get(m.get("volumeName"),{})
+                  need(path in ("/models","/approval","/work"),"unexpected mount path")
+                  options=v.get("mountOptions") or ""
+                  known={"vers","sec","cache","actimeo","rsize","wsize","uid","gid","file_mode","dir_mode","nosharesock","serverino","noserverino","mfsymlinks","nobrl","multichannel","max_channels","seal","ro","rw"}
+                  opts=[x.split("=",1)[0] for x in options.split(",") if x]
+                  print("MOUNT "+label+" "+path+" option names "+(",".join(x for x in opts if x in known) or "provider defaults")+" other option count "+str(sum(x not in known for x in opts)),flush=True)
+                  check(not v.get("secrets") and v.get("storageType")=="AzureFile" and v.get("storageName") in aliases,label+" "+path+" verified SMB alias")
+          print("AUDIT failed checks "+str(len(fail))+" unverified checks "+str(len(pending)),flush=True)
+          print("HOLD GPU host Kerberos ticket acquisition, effective DNS/445 and actual mount latency require live evidence; no GPU retry or config mutation",flush=True)
+          if fail or pending:raise SystemExit("BLOCKED configuration audit incomplete; review exact failing or unknown checks")
+          print("PASS documented control-plane SMB checks; not proof of runtime reliability",flush=True)
+          PY
