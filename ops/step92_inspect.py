@@ -36,7 +36,9 @@ def state():
     # Preserve the already successful CPU image and config, mount both paths
     # through the same verified RO alias, no writable share or initializer.
     t=copy.deepcopy(b.temp(c))
-    t.pop("initContainers",None)
+    # Explicitly clear the previous initializer in the PATCH. Omitting it may
+    # leave an old initializer referencing the removed writable volume.
+    t["initContainers"]=[]
     container=t["containers"][0]
     container["command"]=prior["command"]
     container["args"]=[updated]
@@ -60,6 +62,29 @@ def verify(d,t):
     need(len(v)==1 and v[0].get("storageName")=="ltx-synthetic-approval" and v[0].get("storageType")=="AzureFile","RO volume readback")
     mounts=a.get("volumeMounts",[])
     need(len(mounts)==2 and {(m.get("mountPath"),m.get("volumeName"),m.get("subPath","").strip("/")) for m in mounts}=={("/approval","approval",NEW+"/approval"),("/work","approval",NEW+"/work")},"RO mount readback")
+def patch_inspection(t):
+    # Exactly the prevalidated CPU job. Never replay an ambiguous write.
+    import urllib.request,urllib.error
+    need(t.get("initContainers")==[],"initializer must be explicitly cleared")
+    req=urllib.request.Request("https://management.azure.com"+CPU+"?api-version="+b.API,method="PATCH",data=json.dumps({"properties":{"template":t}}).encode(),headers={"Authorization":"Bearer "+b.TOKEN,"Content-Type":"application/json","Accept":"application/json"})
+    try:
+        with urllib.request.build_opener(b.NoRedirect()).open(req,timeout=75) as response:
+            need(response.status in (200,201,202,204),"unexpected PATCH response; inspect state only")
+            response.read(4*1024*1024+1)
+    except urllib.error.HTTPError as exc:
+        # Do not print raw provider error bodies, tokens, filenames or source.
+        raw=exc.read(65537)
+        if len(raw)<=65536:
+            msg=raw.decode("utf-8",errors="replace").lower()
+            rules={"initializer":"initcontainer" in msg or "init container" in msg,
+                   "volume":"volume" in msg,"mount":"mount" in msg,
+                   "duplicate":"duplicate" in msg,"invalid-reference":"not found" in msg or "not defined" in msg or "invalid reference" in msg,
+                   "subpath":"subpath" in msg,"template":"template" in msg,
+                   "validation":"validation" in msg or "invalid" in msg}
+            print("PATCH ERROR categories "+(",".join(k for k,v in rules.items() if v) or "unclassified"),flush=True)
+        raise SystemExit("BLOCKED ARM PATCH HTTP "+str(exc.code)+"; do not retry mutation") from None
+    except OSError:
+        raise SystemExit("BLOCKED ARM PATCH unknown response; inspect state only") from None
 if __name__=="__main__":
     try:
         mode=os.environ.get("P6_MODE");need(mode in ("plan","apply"),"mode")
@@ -74,7 +99,7 @@ if __name__=="__main__":
             with open(os.environ["GITHUB_OUTPUT"],"a",encoding="utf-8") as out:out.write("fingerprint="+f+"\n")
             sys.exit(0)
         need(os.environ.get("GITHUB_EVENT_NAME")=="workflow_dispatch" and os.environ.get("GITHUB_RUN_ATTEMPT")=="1" and os.environ.get("P6_PLAN_FINGERPRINT")==f,"approved first-attempt plan drift")
-        b.arm(CPU,method="PATCH",body={"properties":{"template":t}})
+        patch_inspection(t)
         for _ in range(30):
             d=b.arm(CPU);s=b.prop(d).get("provisioningState")
             need(s not in {"Failed","Canceled"},"CPU configuration update failed")
