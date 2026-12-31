@@ -55,6 +55,41 @@ def main():
     cols=["Linked","Started","Exited","MountFailure","OOM","Exit1"]
     sysrows=query("ContainerAppSystemLogs"+window+" | summarize Linked=count(), Started=countif(Metadata contains 'ContainerStarted' or Metadata contains 'Successfully started container'), Exited=countif(Metadata contains 'ProcessExited'), MountFailure=countif(Metadata contains 'VolumeMountFailure' or Metadata contains 'AzAuthenticatorLib'), OOM=countif(Metadata contains 'OOMKilled'), Exit1=countif(Metadata contains 'exit code 1')",cols)
     if sysrows is not None and len(sysrows)==1 and all(type(v) is int and v>=0 for v in sysrows[0]):print("SYSTEM "+json.dumps(dict(zip(cols,sysrows[0])),separators=(",",":")),flush=True)
+    # Structured termination evidence is independent of delayed console logs.
+    import subprocess
+    path=p.PROBE+"/executions/"+EXEC
+    response=subprocess.run(["az","rest","--method","get","--url","https://management.azure.com"+path+"?api-version=2026-07-01","--subscription",g.SUB,"--only-show-errors","-o","json"],capture_output=True,text=True,timeout=40)
+    if response.returncode==0:
+        detail=json.loads(response.stdout)
+        need(name(detail)==EXEC and g.prop(detail).get("status")==status and g.payload(g.container(detail))==g.payload(override["containers"][0]),"execution detail binding")
+        known={"BackoffLimitExceeded","DeadlineExceeded","Failed","Error","OOMKilled","Completed","ContainerCannotRun","ImagePullBackOff","ErrImagePull","FailedScheduling","Evicted","NodeLost","FailedMount","VolumeMountFailure","CreateContainerError","CreateContainerConfigError","StartError","Succeeded","Terminated"}
+        reason=g.prop(detail).get("reason")
+        print("DETAIL reason "+(reason if isinstance(reason,str) and reason in known else "other or unavailable"),flush=True)
+        replicas=(g.prop(detail).get("detailedStatus") or {}).get("replicas") or []
+        need(isinstance(replicas,list) and len(replicas)<=16,"replica detail bound")
+        print("DETAIL replicas "+str(len(replicas)),flush=True)
+        for replica in replicas:
+            containers=replica.get("containers") or []
+            need(isinstance(containers,list) and len(containers)<=16,"container detail bound")
+            for entry in containers:
+                code=entry.get("code")
+                print("DETAIL exit "+(str(code) if type(code) is int and -1<=code<=255 else "unavailable"),flush=True)
+    else:print("DETAIL newer API unavailable",flush=True)
+    # Count only fixed event classes and their timestamp boundaries.
+    for label,predicate in (("image-pull","Metadata contains 'Pulled'"),("container-start","Metadata contains 'ContainerStarted' or Metadata contains 'Successfully started container'"),("process-exit","Metadata contains 'ProcessExited'"),("mount-failure","Metadata contains 'VolumeMountFailure' or Metadata contains 'AzAuthenticatorLib'"),("deadline","Metadata contains 'DeadlineExceeded' or Metadata contains 'ReplicaTimeout'")):
+        rr=query("ContainerAppSystemLogs"+window+" | where "+predicate+" | summarize Count=count(), First=min(TimeGenerated), Last=max(TimeGenerated)",["Count","First","Last"])
+        if rr and len(rr)==1 and type(rr[0][0]) is int and rr[0][0]>0:
+            print("EVENT "+label+" count="+str(rr[0][0])+" first="+ts(rr[0][1]).isoformat()+" last="+ts(rr[0][2]).isoformat(),flush=True)
+    # Parent runs a fixed seven-line bootstrap. A traceback at its early
+    # lines can distinguish inherited paths from import failure.
+    # Never emit traceback messages or arbitrary source text.
+    rr=query("ContainerAppConsoleLogs"+window+" | extend Message=tostring(column_ifexists('Log',column_ifexists('Log_s',''))) | where Message contains 'File ' and Message contains 'line ' | project Message | take 50",["Message"])
+    if rr:
+        lines=set()
+        for row in rr:
+            if isinstance(row[0],str) and len(row[0])<=16000:
+                lines.update(int(x) for x in re.findall(r'File "<string>", line ([0-9]{1,4})',row[0]))
+        print("DETAIL in-memory traceback line numbers "+",".join(str(x) for x in sorted(lines)),flush=True)
     messages=None
     for table in ("ContainerAppConsoleLogs","ContainerAppConsoleLogs_CL"):
         rr=query(table+window+" | extend Message=tostring(column_ifexists('Log',column_ifexists('Log_s',''))) | project Message | take 101",["Message"])
