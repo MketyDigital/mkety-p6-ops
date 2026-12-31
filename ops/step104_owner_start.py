@@ -4,8 +4,8 @@ Requires interactive confirmation and an exclusive local submission receipt.
 """
 import hashlib,importlib,json,os,re,sys,tempfile,urllib.request,urllib.error
 from pathlib import Path
-REV="d715fcc67ed37dfbdaf52788e4f44f6629f565b6"
-MODULES=[["step90_gpu","a9ab2477f44abfa0f5c68dff0715b351ef9d96a0"],["step104_import_probe","6193ad547de0f2521034eaf5678b2223985d3985"],["step104_cpu_preview","682b84e66c24df2764997dbcad85403abb45bf84"]]
+REV="45b4605a9e967827bd9573c9beae68e101b80fed"
+MODULES=[["step90_gpu","a9ab2477f44abfa0f5c68dff0715b351ef9d96a0"],["step104_import_probe","6193ad547de0f2521034eaf5678b2223985d3985"],["step104_cpu_preview","e75d19717117a83b5f094cf90d03c9b040d6a2d6"]]
 OVERRIDE="8b4089fca277497c03367aec42017258985c7e7b10f9c82b339de3cb9592d272"
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self,*args,**kwargs):return None
