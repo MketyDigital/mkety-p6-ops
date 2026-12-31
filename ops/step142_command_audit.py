@@ -471,6 +471,17 @@ def main():
                     pairs.append(y.value if isinstance(y,ast.Constant) and y.value in ("cpu","disk","none") else "dynamic")
     need(len(pairs)==1,"unique offload flag")
     print("COMMAND offload "+pairs[0],flush=True)
+    links={child:parent for parent in ast.walk(fn) for child in ast.iter_child_nodes(parent)}
+    markers=[n for n in ast.walk(fn) if isinstance(n,ast.Constant) and n.value=="--marker-root-path"]
+    need(len(markers)==1,"unique marker flag")
+    chain=[];node=markers[0]
+    while node is not fn:
+        node=links[node];chain.append(node)
+    print("COMMAND marker flag AST ancestors "+",".join(type(n).__name__ for n in chain),flush=True)
+    guarded=any(isinstance(n,(ast.If,ast.IfExp,ast.BoolOp,ast.Match,ast.For,ast.While,ast.comprehension,ast.Try)) for n in chain)
+    print("COMMAND marker flag syntactically conditional "+str(guarded),flush=True)
+    print("HOLD syntax does not establish execution if an earlier control-flow exit occurs",flush=True)
+
     print("HOLD absent literal flag does not establish upstream default; compare pinned CLI and model checkpoint metadata separately",flush=True)
     print("PASS bounded pinned-image static source analysis; no image execution, GPU, raw source or permission changes",flush=True)
 if __name__=="__main__":
