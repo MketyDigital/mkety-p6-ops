@@ -1,0 +1,148 @@
+name: P6 Step 90 GPU admission audit (read-only)
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/p6-step90-admission.yml'
+permissions: {}
+concurrency:
+  group: p6-azure-readonly
+  cancel-in-progress: false
+jobs:
+  audit:
+    if: github.repository_id == '1519147340' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      id-token: write
+    steps:
+      - name: Authenticate read-only
+        uses: azure/login@a457da9ea143d694b1b9c7c869ebb04ebe844ef5
+        with:
+          client-id: ${{ secrets.P6_AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.P6_AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.P6_AZURE_SUBSCRIPTION_ID }}
+      - name: Check existing GPU admission, no mutations
+        env:
+          AZURE_CORE_OUTPUT: none
+          SUB: ${{ secrets.P6_AZURE_SUBSCRIPTION_ID }}
+          TENANT: ${{ secrets.P6_AZURE_TENANT_ID }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib,json,os,re,subprocess
+          sub=os.environ["SUB"]
+          def need(ok,msg):
+              if not ok:raise SystemExit("BLOCKED "+msg)
+          def az(args,optional=False):
+              p=subprocess.run(["az",*args,"--only-show-errors","-o","json"],capture_output=True,text=True,timeout=40)
+              if p.returncode:
+                  if optional:return None
+                  raise SystemExit("BLOCKED Azure read failed")
+              try:return json.loads(p.stdout)
+              except ValueError:
+                  if optional:return None
+                  raise SystemExit("BLOCKED Azure read response")
+          a=az(["account","show"])
+          need(sub=="693b87c2-606b-4cd5-8ebb-3b8f36a1a9ad" and a.get("id")==sub and a.get("tenantId")==os.environ["TENANT"] and a.get("state")=="Enabled","subscription")
+          base="/subscriptions/"+sub
+          rg=base+"/resourceGroups/mkety-shared-prod-rg"
+          env=base+"/resourceGroups/mkety-ai-gpu-rg/providers/Microsoft.App/managedEnvironments/mkety-ltx-isolated-env"
+          cpu=rg+"/providers/Microsoft.App/jobs/mkety-ltx-mount-probe"
+          gpu=rg+"/providers/Microsoft.App/jobs/mkety-ltx-synthetic-a100-v1"
+          acr=rg+"/providers/Microsoft.ContainerRegistry/registries/mketyprodacr"
+          def get(path,api="2026-03-02-preview",optional=False):
+              need(path.startswith(base+"/"),"unexpected ARM scope")
+              return az(["rest","--method","get","--url","https://management.azure.com"+path+"?api-version="+api,"--subscription",sub],optional)
+          def p(d):return d.get("properties",{})
+          def ph(c):return hashlib.sha256(json.dumps({"command":c.get("command") or [],"args":c.get("args") or []},sort_keys=True,separators=(",",":")).encode()).hexdigest()
+          def main(d):
+              c=p(d).get("template",{}).get("containers",[])
+              need(len(c)==1,"container count")
+              return c[0]
+          def history(path,n,success):
+              h=get(path+"/executions","2026-01-01");rows=h.get("value",[])
+              statuses=[p(x).get("status") for x in rows]
+              need(not h.get("nextLink") and len(rows)==n and statuses.count("Succeeded")==success and all(x in {"Succeeded","Failed","Stopped","Canceled","Cancelled"} for x in statuses),"execution history")
+              return rows
+          c=get(cpu);g=get(gpu);e=get(env)
+          need(ph(main(c))=="bd0269d87eb65e7de59840b32c720d5c843b612ee2aa2f2630dde320c44a8815","fresh CPU main drift")
+          ins=p(c).get("template",{}).get("initContainers",[])
+          need(len(ins)==1 and ph(ins[0])=="09598231e29ac2041f4bd2951b641b69acc6ddd6a761300e8b7094d2ff984825","fresh CPU init drift")
+          ch=history(cpu,6,6);gh=history(gpu,4,1)
+          seed=[x for x in ch if x.get("name","").endswith("-nv3yuaw")]
+          need(len(seed)==1 and p(seed[0]).get("status")=="Succeeded" and ph(main(seed[0]))==ph(main(c)),"accepted CPU seed mismatch")
+          need({x.get("name","").rsplit("/",1)[-1] for x in gh}>={"mkety-ltx-synthetic-a100-v1-"+s for s in ("775mdnz","qi91p66","bbcng8k")},"GPU history drift")
+          print("PASS accepted CPU seed and unchanged four terminal GPU executions",flush=True)
+          image="mketyprodacr.azurecr.io/studio-ltx-runtime@sha256:fd5ca5f14260ba67a754ca662e847c3b3dfef35254a2e64f02f254f649c6d557"
+          cfg=p(g).get("configuration",{});m=cfg.get("manualTriggerConfig",{});r=main(g).get("resources",{})
+          need(g.get("id","").lower()==gpu.lower() and p(g).get("provisioningState")=="Succeeded" and (p(g).get("environmentId") or p(g).get("managedEnvironmentId") or "").lower()==env.lower(),"GPU job binding")
+          need(ph(main(g))=="e0fdcada6cdc8834235e02233a5a38b92399f2f47614fa29ec3d0324f4f4587f" and main(g).get("image")==image,"GPU payload/image drift")
+          need(cfg.get("triggerType")=="Manual" and cfg.get("replicaRetryLimit")==0 and cfg.get("replicaTimeout")==600 and m.get("parallelism")==1 and m.get("replicaCompletionCount")==1,"GPU execution bounds")
+          need(r.get("cpu")==24 and r.get("memory")=="220Gi" and r.get("gpu")==1 and not main(g).get("env") and not cfg.get("secrets") and not p(g).get("template",{}).get("initContainers"),"GPU template resources or credential drift")
+          print("PASS pinned image, exact previous payload, one 24 CPU/220 GiB/1 GPU replica, 600s timeout, zero retries",flush=True)
+          profile=p(g).get("workloadProfileName");profiles=p(e).get("workloadProfiles",[])
+          need(p(e).get("provisioningState")=="Succeeded" and p(e).get("vnetConfiguration",{}).get("internal") is True and e.get("location","").lower().replace(" ","")=="westus3","environment health")
+          need(len([x for x in profiles if x.get("name")==profile and x.get("workloadProfileType")=="Consumption-GPU-NC24-A100"])==1,"A100 profile mismatch")
+          print("PASS existing isolated A100 environment/profile",flush=True)
+          t=p(g).get("template",{});v={x["name"]:x for x in t.get("volumes",[])};mounts=main(g).get("volumeMounts",[])
+          need(len(v)==3 and len(mounts)==3,"GPU mount count")
+          old="mkety-synthetic-a100-20261230-v1"
+          actual={(x.get("mountPath"),v[x["volumeName"]].get("storageName"),x.get("subPath","").strip("/")) for x in mounts}
+          need(("/approval","ltx-synthetic-approval",old+"/approval") in actual and ("/work","ltx-attempts",old+"/work") in actual and any(x[0]=="/models" and x[1]=="ltx-models" for x in actual) and all(x.get("storageType")=="AzureFile" and not x.get("secrets") for x in v.values()),"GPU mount alias drift")
+          ei=(e.get("identity") or {}).get("userAssignedIdentities",{});ident={}
+          for alias,account,share,mode in (("ltx-models","mketymodelsprod","models","ReadOnly"),("ltx-synthetic-approval","mketyattemptsprod","attempts","ReadOnly"),("ltx-attempts","mketyattemptsprod","attempts","ReadWrite")):
+              f=p(get(env+"/storages/"+alias)).get("azureFile",{})
+              need(f.get("accountName")==account and f.get("shareName")==share and f.get("accessMode")==mode and f.get("identity") in ei and not f.get("accountKey") and not f.get("accountKeyVaultProperties"),"storage alias drift")
+              ident[alias]=f["identity"]
+          need(ident["ltx-attempts"]==ident["ltx-synthetic-approval"] and ident["ltx-models"]!=ident["ltx-attempts"] and len(ei)==2,"environment mount identity drift")
+          def exact_role(scope,principal,role):
+              d=get(scope+"/providers/Microsoft.Authorization/roleAssignments","2022-04-01",True)
+              if not d or d.get("nextLink"):return False
+              return any(p(x).get("scope","").lower()==scope.lower() and p(x).get("principalId")==principal and p(x).get("roleDefinitionId","").lower().endswith("/"+role) for x in d.get("value",[]))
+          pending=[]
+          for alias,account in (("ltx-models","mketymodelsprod"),("ltx-attempts","mketyattemptsprod")):
+              scope=rg+"/providers/Microsoft.Storage/storageAccounts/"+account
+              s=get(scope,"2025-06-01",True)
+              if s is None:pending.append(account+" posture unavailable");continue
+              sp=p(s)
+              need(sp.get("publicNetworkAccess")=="Disabled" and sp.get("allowSharedKeyAccess") is False,"storage network or key posture")
+              pe=sp.get("privateEndpointConnections",[])
+              need(any(p(x).get("privateLinkServiceConnectionState",{}).get("status")=="Approved" for x in pe),"storage private endpoint approval")
+              if sp.get("isSmbOAuthEnabled") is not True and sp.get("azureFilesIdentityBasedAuthentication",{}).get("isSmbOAuthEnabled") is not True:pending.append(account+" SMB OAuth field not confirmed")
+              principal=ei[ident[alias]].get("principalId")
+              if not principal or not exact_role(scope,principal,"a235d3ee-5935-4cfb-8cc5-a3303ad5995e"):pending.append(account+" exact mount role not confirmed")
+          ar=get(acr,"2025-11-01",True)
+          if ar is None:ar=get(acr,"2023-07-01",True)
+          if ar is None:pending.append("registry posture unavailable")
+          else:need(ar.get("sku",{}).get("name")=="Basic" and p(ar).get("adminUserEnabled") is False,"registry posture")
+          gi=(g.get("identity") or {}).get("userAssignedIdentities",{})
+          regs=cfg.get("registries",[]);settings=cfg.get("identitySettings",[])
+          need(len(gi)==1 and len(regs)==1 and regs[0].get("server")=="mketyprodacr.azurecr.io" and regs[0].get("identity") in gi and not regs[0].get("passwordSecretRef") and not regs[0].get("username"),"registry identity drift")
+          need(len(settings)==1 and settings[0].get("identity") in gi and settings[0].get("lifecycle")=="None","GPU runtime identity lifecycle drift")
+          principal=next(iter(gi.values())).get("principalId")
+          if not principal or not exact_role(acr,principal,"7f951dda-4ed3-4680-a7ca-43fe172d538d"):pending.append("exact registry AcrPull role not confirmed")
+          print("PASS old scoped GPU mounts, separated environment identities and runtime lifecycle None",flush=True)
+          def check_quota(doc,label):
+              if not doc or doc.get("nextLink"):
+                  pending.append(label+" quota unavailable");return
+              rows=[x for x in doc.get("value",[]) if "a100" in json.dumps(x.get("name",{})).lower() and "consumption" in json.dumps(x.get("name",{})).lower()]
+              if len(rows)!=1:
+                  pending.append(label+" exact consumption A100 quota not identified");return
+              x=rows[0]
+              need(x.get("currentValue")==0 and isinstance(x.get("limit"),(float,int)) and x["limit"]>=1,label+" A100 not idle or capacity unavailable")
+              print("PASS "+label+" A100 usage 0 / "+str(x["limit"]),flush=True)
+          check_quota(get(env+"/usages","2025-01-01",True),"environment")
+          check_quota(get(base+"/providers/Microsoft.App/locations/westus3/usages","2026-01-01",True),"regional")
+          # Aggregate cost visibility is not an execution-level meter receipt.
+          # No subscription billing values are printed to the public repository.
+          body={"type":"ActualCost","timeframe":"Custom","timePeriod":{"from":"2026-12-30T00:00:00Z","to":"2026-12-31T23:59:59Z"},"dataset":{"granularity":"Daily","aggregation":{"totalCost":{"name":"PreTaxCost","function":"Sum"}},"filter":{"dimensions":{"name":"ResourceId","operator":"In","values":[gpu]}}}}
+          cost=az(["rest","--method","post","--url","https://management.azure.com"+rg+"/providers/Microsoft.CostManagement/query?api-version=2025-03-01","--subscription",sub,"--body",json.dumps(body)],True)
+          print("COST exact-job aggregate query "+("available (not exact execution meter)" if cost is not None else "unavailable to auditor"),flush=True)
+          for x in pending:print("PENDING "+x,flush=True)
+          print("HOLD exact prior GPU allocation charges unresolved; no paid admission or dispatch in this workflow",flush=True)
+          if pending:raise SystemExit("BLOCKED one or more live admission checks unavailable")
+          print("PASS read-only configuration audit; separate cost/security admission remains required",flush=True)
+          PY
