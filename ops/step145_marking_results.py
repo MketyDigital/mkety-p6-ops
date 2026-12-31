@@ -123,6 +123,43 @@ def main():
             print("CONSOLE "+table+" linked "+str(len(rr)),flush=True)
             if rr and messages is None:messages=[x[0] for x in rr]
         else:print("CONSOLE "+table+" unavailable",flush=True)
+    # Exact or exclusive system-identifier linkage. No raw identifiers,
+    # unlinked console content or arbitrary paths are emitted.
+    timewindow=" | where TimeGenerated between (datetime("+(st-timedelta(minutes=5)).isoformat()+") .. datetime("+(en+timedelta(minutes=30)).isoformat()+"))"
+    fields=("ContainerGroupName","ContainerGroupId","ContainerId","ReplicaName","ReplicaId","PodName","PodUid")
+    def column(f):return "tostring(column_ifexists('"+f+"',column_ifexists('"+f+"_s','')))"
+    projection=" | project "+", ".join(k+"="+column(k) for k in fields)+" | distinct "+", ".join(fields)+" | take 101"
+    candidates=set()
+    for table in ("ContainerAppSystemLogs","ContainerAppSystemLogs_CL"):
+        rr=query(table+window+projection,list(fields))
+        if rr is None:continue
+        for row in rr:
+            for key,value in zip(fields,row):
+                if isinstance(value,str) and 12<=len(value)<=180 and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.:-]*",value) and value not in ("mkety-ltx-marking-loader","mkety-ltx-mount-probe","mkety-ltx-synthetic-a100-v1"):
+                    candidates.add((key,value))
+    need(len(candidates)<=32,"replica identifier bound")
+    print("CORRELATION exact system identifier candidates "+str(len(candidates)),flush=True)
+    verified=[]
+    exact="Metadata matches regex @'(^|[^a-zA-Z0-9])"+EXEC+"($|[^a-zA-Z0-9]|-)'"
+    for key,value in sorted(candidates):
+        pred=column(key)+" == '"+value+"'"
+        rr=query("ContainerAppSystemLogs"+timewindow+" | where "+pred+" | extend Metadata=tostring(pack_all()) | summarize Total=count(), Linked=countif("+exact+")",["Total","Linked"])
+        if rr and len(rr)==1 and type(rr[0][0]) is int and rr[0][0]>0 and rr[0][0]==rr[0][1]:verified.append(pred)
+    print("CORRELATION exclusive system identifiers "+str(len(verified)),flush=True)
+    if verified:
+        match=" | extend Metadata=tostring(pack_all()) | where "+" or ".join(["("+exact+")"]+["("+x+")" for x in verified])
+        for table in ("ContainerAppConsoleLogs","ContainerAppConsoleLogs_CL"):
+            rr=query(table+timewindow+match+" | extend Message=tostring(column_ifexists('Log',column_ifexists('Log_s',''))) | project Message | take 101",["Message"])
+            if rr is None:continue
+            need(all(isinstance(x[0],str) and len(x[0])<=16384 for x in rr),"correlated console bounds")
+            print("CONSOLE "+table+" exact-or-exclusive-linked "+str(len(rr)),flush=True)
+            # Each query returns the complete union, not a concatenation
+            # that would double count the same diagnostic records.
+            if rr and len(rr)>len(messages or []):messages=[x[0] for x in rr]
+    marker_window=" | where TimeGenerated between (datetime("+(st-timedelta(minutes=1)).isoformat()+") .. datetime("+(en+timedelta(minutes=5)).isoformat()+"))"
+    cols=["Imports","Metadata","Complete"]
+    rr=query("ContainerAppConsoleLogs"+marker_window+" | extend Message=tostring(column_ifexists('Log',column_ifexists('Log_s',''))) | summarize Imports=countif(Message startswith 'MARKING_IMPORT '), Metadata=countif(Message startswith 'DEPENDENCY_METADATA '), Complete=countif(Message == 'PASS CPU MARKING DEPENDENCY AUDIT')",cols)
+    if rr and len(rr)==1 and all(type(v) is int and v>=0 for v in rr[0]):print("MARKER window counts only; not accepted as execution evidence "+json.dumps(dict(zip(cols,rr[0])),separators=(",",":")),flush=True)
     need(messages is not None and len(messages)>0,"linked console not yet available; requery only")
     mount_absent=messages.count("PASS CPU MODEL MOUNT absent")
     mount_ro=messages.count("PASS CPU MODEL MOUNT inherited-readonly")
