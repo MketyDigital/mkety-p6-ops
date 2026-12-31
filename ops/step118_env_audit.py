@@ -1,0 +1,51 @@
+"""Static environment audit against exact pinned command and source.
+No source execution, env values from live process or raw source publication.
+"""
+import ast,hashlib
+from step90_gpu import container,payload,IMAGE
+from step104_cpu_preview import GPU_SHA
+from step95_integration import BENCHMARK_SHA,RUNNER_SHA
+from step112_env_compare import label,SAFE
+def need(ok,label):
+    if not ok:raise SystemExit("BLOCKED "+label)
+def inspect_gpu_environment(job,found):
+    c=container(job);need(payload(c)==GPU_SHA and c["image"]==IMAGE,"exact GPU payload")
+    b=found["opt/mkety-ltx/benchmark_runtime.py"];r=found["opt/mkety-ltx/runner.py"]
+    need(hashlib.sha256(b).hexdigest()==BENCHMARK_SHA and hashlib.sha256(r).hexdigest()==RUNNER_SHA,"source digests")
+    parent=ast.parse(c["args"][0]);launch=[n for n in ast.walk(parent) if isinstance(n,ast.Call) and label(n.func)=="os.execve"]
+    need(len(launch)==1 and len(launch[0].args)==3,"unique launch")
+    call=launch[0].args[2]
+    if isinstance(call,ast.Name):
+        binds=[n.value for n in parent.body if isinstance(n,ast.Assign) and len(n.targets)==1 and isinstance(n.targets[0],ast.Name) and n.targets[0].id==call.id]
+        need(len(binds)==1,"launch map binding");call=binds[0]
+    need(isinstance(call,ast.Call) and not call.args and not call.keywords and isinstance(call.func,ast.Attribute) and isinstance(call.func.value,ast.Name),"fixed launch helper call")
+    alias=call.func.value.id;fn_name=call.func.attr
+    imports=[n for n in parent.body if isinstance(n,ast.Import) for x in n.names if (x.asname or x.name)==alias and x.name in ("benchmark_runtime","runner")]
+    need(len(imports)==1,"launch helper import")
+    module=next(x.name for x in imports[0].names if (x.asname or x.name)==alias)
+    tree=ast.parse(b if module=="benchmark_runtime" else r)
+    funcs=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name==fn_name]
+    need(len(funcs)==1,"launch helper source")
+    fn=funcs[0]
+    print("ENV helper bound to exact "+module+" function lines "+str(fn.lineno)+"-"+str(fn.end_lineno),flush=True)
+    # Count literal key mentions only, not evidence of runtime presence.
+    keys={n.value for n in ast.walk(fn) if isinstance(n,ast.Constant) and isinstance(n.value,str) and n.value in SAFE}
+    print("ENV helper allowlisted key mentions "+(",".join(sorted(keys)) or "none"),flush=True)
+    # Resolve simple return of dictionary or a named local dictionary.
+    returns=[n.value for n in ast.walk(fn) if isinstance(n,ast.Return)]
+    if len(returns)==1:
+        node=returns[0]
+        if isinstance(node,ast.Name):
+            binds=[n.value for n in fn.body if isinstance(n,ast.Assign) and len(n.targets)==1 and isinstance(n.targets[0],ast.Name) and n.targets[0].id==node.id]
+            if len(binds)==1:node=binds[0]
+        if isinstance(node,ast.Dict) and all(isinstance(k,ast.Constant) and isinstance(k.value,str) for k in node.keys):
+            mapping={k.value:v for k,v in zip(node.keys,node.values)}
+            print("ENV helper fixed map keys "+",".join(sorted(set(mapping)&SAFE))+" other count "+str(len(set(mapping)-SAFE)),flush=True)
+            # Output only expected equality comparisons, not values.
+            expected={"PYTHONPATH":"/opt/ltx-core:/opt/ltx-pipelines","HF_HUB_OFFLINE":"1","TRANSFORMERS_OFFLINE":"1","PYTHONDONTWRITEBYTECODE":"1","TOKENIZERS_PARALLELISM":"false"}
+            for k,v in expected.items():
+                n=mapping.get(k)
+                state="absent" if n is None else "matches CPU" if isinstance(n,ast.Constant) and n.value==v else "different literal" if isinstance(n,ast.Constant) else "dynamic"
+                print("COMPARE "+k+" "+state,flush=True)
+        else:print("HOLD helper return map not statically resolved",flush=True)
+    print("PASS exact GPU environment helper source located; no runtime environment or import execution observed",flush=True)
