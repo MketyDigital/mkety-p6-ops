@@ -1,0 +1,94 @@
+name: P6 runtime recovery capability audit (read-only)
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/p6-runtime-recovery-audit.yml'
+permissions: {}
+concurrency:
+  group: p6-azure-readonly
+  cancel-in-progress: false
+jobs:
+  audit:
+    if: github.repository_id == '1519147340' && github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || github.event_name == 'push')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+    steps:
+      - name: Authenticate read-only
+        uses: azure/login@a457da9ea143d694b1b9c7c869ebb04ebe844ef5
+        with:
+          client-id: ${{ secrets.P6_AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.P6_AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.P6_AZURE_SUBSCRIPTION_ID }}
+      - name: Check existing CPU runtime source recovery path
+        env:
+          AZURE_CORE_OUTPUT: none
+          SUB: ${{ secrets.P6_AZURE_SUBSCRIPTION_ID }}
+          TENANT: ${{ secrets.P6_AZURE_TENANT_ID }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import ast,hashlib,json,os,subprocess,re
+          def need(ok,msg):
+              if not ok:raise SystemExit("BLOCKED "+msg)
+          def az(args,optional=False):
+              p=subprocess.run(["az",*args,"--only-show-errors","-o","json"],capture_output=True,text=True,timeout=45)
+              if p.returncode:
+                  if optional:return None
+                  raise SystemExit("BLOCKED Azure metadata read")
+              return json.loads(p.stdout)
+          sub=os.environ["SUB"];a=az(["account","show"])
+          need(sub=="693b87c2-606b-4cd5-8ebb-3b8f36a1a9ad" and a.get("id")==sub and a.get("tenantId")==os.environ["TENANT"] and a.get("state")=="Enabled","subscription")
+          rg="/subscriptions/"+sub+"/resourceGroups/mkety-shared-prod-rg"
+          root=rg+"/providers/Microsoft.App/jobs/"
+          cpu=root+"mkety-ltx-mount-probe";gpu=root+"mkety-ltx-synthetic-a100-v1";probe=root+"mkety-ltx-marking-loader"
+          env="/subscriptions/"+sub+"/resourceGroups/mkety-ai-gpu-rg/providers/Microsoft.App/managedEnvironments/mkety-ltx-isolated-env"
+          image="mketyprodacr.azurecr.io/studio-ltx-runtime@sha256:fd5ca5f14260ba67a754ca662e847c3b3dfef35254a2e64f02f254f649c6d557"
+          def get(path,api="2026-03-02-preview",optional=False):
+              return az(["rest","--method","get","--url","https://management.azure.com"+path+"?api-version="+api,"--subscription",sub],optional)
+          def p(d):return d.get("properties",{})
+          def t(d):return p(d).get("template",{})
+          def one(d):
+              cc=t(d).get("containers",[]);need(len(cc)==1,"container count");return cc[0]
+          def ph(c):return hashlib.sha256(json.dumps({"command":c.get("command") or [],"args":c.get("args") or []},sort_keys=True,separators=(",",":")).encode()).hexdigest()
+          def history(path):
+              d=get(path+"/executions","2026-01-01");need(not d.get("nextLink"),"history pagination");return d.get("value",[])
+          def name(x):return x.get("name","").rsplit("/",1)[-1]
+          c=get(cpu);g=get(gpu)
+          need(ph(one(c))=="e73fed34d9fc35ee936887ff008553fa99c692adc6df706187a0f9052933a91c" and ph(one(g))=="68591776740968195f3adeff226720be8b251fb3ab319a06876b16549363355f","diagnostic payload drift")
+          ch=history(cpu);gh=history(gpu)
+          need(len(ch)==7 and all(p(x).get("status")=="Succeeded" for x in ch) and any(name(x)=="mkety-ltx-mount-probe-4tmrgya" for x in ch) and len(gh)==5 and sum(p(x).get("status")=="Failed" for x in gh)==4 and sum(p(x).get("status")=="Succeeded" for x in gh)==1,"history drift")
+          print("PASS exact seven CPU and five GPU histories; no replay",flush=True)
+          source=one(g)["args"][0];tree=ast.parse(source)
+          child=[x.value for x in ast.walk(tree) if isinstance(x,ast.Constant) and isinstance(x.value,str) and "def restrict_local():" in x.value]
+          need(len(child)==1,"nested diagnostic")
+          parsed=ast.parse(child[0])
+          calls=[x for x in ast.walk(parsed) if isinstance(x,ast.Call) and isinstance(x.func,ast.Attribute) and isinstance(x.func.value,ast.Name) and x.func.value.id=="b" and x.func.attr=="synthetic_a100"]
+          need(len(calls)==1,"synthetic runtime call")
+          print("PASS exact payload calls in-image benchmark_runtime.synthetic_a100; source not included in ARM arguments",flush=True)
+          d=get(probe,optional=True)
+          if d is None:raise SystemExit("BLOCKED existing CPU model diagnostic unavailable")
+          cfg=p(d).get("configuration",{});manual=cfg.get("manualTriggerConfig",{});r=one(d).get("resources",{})
+          need(d.get("id","").lower()==probe.lower() and (p(d).get("environmentId") or p(d).get("managedEnvironmentId") or "").lower()==env.lower() and p(d).get("workloadProfileName")=="Consumption" and p(d).get("provisioningState")=="Succeeded","CPU runtime binding")
+          need(one(d).get("image")==image and not r.get("gpu") and cfg.get("triggerType")=="Manual" and cfg.get("replicaRetryLimit")==0 and manual.get("parallelism")==1 and manual.get("replicaCompletionCount")==1 and not cfg.get("secrets"),"CPU runtime image or configuration drift")
+          ids=(d.get("identity") or {}).get("userAssignedIdentities",{});regs=cfg.get("registries",[]);settings=cfg.get("identitySettings",[])
+          need(len(ids)==1 and len(regs)==1 and regs[0].get("server")=="mketyprodacr.azurecr.io" and regs[0].get("identity") in ids and not regs[0].get("passwordSecretRef") and len(settings)==1 and settings[0].get("identity") in ids and settings[0].get("lifecycle")=="None","CPU pull-only runtime identity")
+          vols={v["name"]:v for v in t(d).get("volumes",[])}
+          mounts=one(d).get("volumeMounts",[])
+          need(len(vols)==1 and len(mounts)==1 and mounts[0].get("mountPath")=="/models" and vols[mounts[0]["volumeName"]].get("storageType")=="AzureFile" and vols[mounts[0]["volumeName"]].get("storageName")=="ltx-models","CPU model-only mount")
+          ro=p(get(env+"/storages/ltx-models")).get("azureFile",{})
+          need(ro.get("accessMode")=="ReadOnly" and ro.get("accountName")=="mketymodelsprod" and ro.get("shareName")=="models" and ro.get("identity") and not ro.get("accountKey"),"model RO alias")
+          h=history(probe)
+          need(all(p(x).get("status") in {"Succeeded","Failed","Stopped","Canceled","Cancelled"} for x in h),"CPU runtime has active or unknown execution")
+          hits=[x for x in h if name(x)=="mkety-ltx-marking-loader-yig1w5f"]
+          need(len(hits)==1 and p(hits[0]).get("status")=="Succeeded" and one(hits[0]).get("image")==image,"prior accepted runtime execution")
+          print("PASS existing CPU model runtime has exact pinned image, RO model mount and lifecycle None",flush=True)
+          print("STATE CPU runtime historical executions "+str(len(h))+"; terminal only; current payload sha256 "+ph(one(d)),flush=True)
+          # Source recovery must not grant extra roles or publish private image source.
+          # The existing diagnostic writer is scoped only to the mount probe and A100.
+          print("HOLD CPU runtime source inspection would require separately authorized use of this existing CPU job or owner-provided exact source; no role grant, patch or start performed",flush=True)
+          print("PASS read-only recovery capability audit",flush=True)
+          PY
