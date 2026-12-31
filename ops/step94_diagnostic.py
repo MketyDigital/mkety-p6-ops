@@ -8,7 +8,8 @@ import os
 import selectors
 import signal
 import subprocess
-import sys
+import json
+import stat
 import time
 
 TAIL_LIMIT = 8192
@@ -50,9 +51,10 @@ def run_bounded(args,seconds,stage,report=emit):
     started=time.monotonic();deadline=started+seconds
     tail=bytearray();seen=set();proc=None
     outcome="failed";code=None
-    old=None
+    old=None;termination_requested=False
     def terminate(_signum,_frame):
-        raise DiagnosticFailure("terminated")
+        nonlocal termination_requested
+        termination_requested=True
     def stop_group():
         if proc is None:return
         try:os.killpg(proc.pid,signal.SIGKILL)
@@ -69,6 +71,7 @@ def run_bounded(args,seconds,stage,report=emit):
         with selectors.DefaultSelector() as sel:
             sel.register(fd,selectors.EVENT_READ)
             while True:
+                if termination_requested:raise DiagnosticFailure("terminated")
                 remaining=deadline-time.monotonic()
                 if remaining<=0:raise DiagnosticFailure("timeout")
                 if proc.poll() is not None and not sel.get_map():break
@@ -79,10 +82,12 @@ def run_bounded(args,seconds,stage,report=emit):
                     except BlockingIOError:continue
                     if not chunk:sel.unregister(key.fd);continue
                     # Match across chunk boundaries, retain at most 8192 bytes.
-                    tail.extend(chunk)
-                    seen.update(classify(tail))
-                    if len(tail)>TAIL_LIMIT:del tail[:-TAIL_LIMIT]
+                    # Classify overlap + chunk, then trim before retaining.
+                    overlap=tail[-128:]+chunk
+                    seen.update(classify(overlap))
+                    tail=bytearray((tail+chunk)[-TAIL_LIMIT:])
         code=proc.wait(timeout=max(0.01,deadline-time.monotonic()))
+        if termination_requested:raise DiagnosticFailure("terminated")
         if code!=0:raise DiagnosticFailure("nonzero-exit")
         outcome="succeeded"
     except DiagnosticFailure as exc:
@@ -92,14 +97,91 @@ def run_bounded(args,seconds,stage,report=emit):
         outcome="subprocess-error"
         raise DiagnosticFailure("subprocess-error") from None
     finally:
-        if proc is not None:
-            try:
-                # Even a successfully exited parent may have left descendants.
-                stop_group()
-            finally:
-                if proc.stdout is not None:proc.stdout.close()
-        if old is not None:signal.signal(signal.SIGTERM,old)
+        cleanup_failed=False
+        try:
+            if proc is not None:
+                try:stop_group()
+                except (OSError,DiagnosticFailure):cleanup_failed=True
+                finally:
+                    if proc.stdout is not None:proc.stdout.close()
+        finally:
+            if old is not None:signal.signal(signal.SIGTERM,old)
+        if cleanup_failed:outcome="cleanup-unconfirmed"
+        elif termination_requested:outcome="terminated"
         report({"stage":stage,"event":"terminal","outcome":outcome,
                 "exit":code if type(code) is int and -255<=code<=255 else None,
                 "elapsedMs":max(0,round((time.monotonic()-started)*1000)),
                 "classifications":sorted(seen),"retainedBytes":len(tail)})
+        if cleanup_failed:raise DiagnosticFailure("cleanup-unconfirmed")
+        if termination_requested:raise DiagnosticFailure("terminated")
+
+# Offline candidate for fixed, synthetic-only attempt evidence.
+# Caller must independently prove exact approved namespace and empty work
+# before creating the journal. The journal never accepts prompts or paths.
+JOURNAL_NAME="synthetic-stages.jsonl"
+MAX_RECORDS=32
+MAX_JOURNAL_BYTES=32768
+OUTCOMES=frozenset(("succeeded","failed","timeout","terminated","nonzero-exit",
+                    "missing-pipe","cleanup-unconfirmed","subprocess-error"))
+def validate_record(record):
+    require(isinstance(record,dict) and record.get("stage") in STAGES,"invalid-record-stage")
+    event=record.get("event")
+    if event=="start":
+        require(set(record)=={"stage","event"},"invalid-start-fields")
+    elif event=="terminal":
+        require(set(record)=={"stage","event","outcome","exit","elapsedMs","classifications","retainedBytes"},"invalid-terminal-fields")
+        require(record["outcome"] in OUTCOMES,"invalid-outcome")
+        require(record["exit"] is None or type(record["exit"]) is int and -255<=record["exit"]<=255,"invalid-exit")
+        require(type(record["elapsedMs"]) is int and 0<=record["elapsedMs"]<=600000,"invalid-elapsed")
+        require(type(record["retainedBytes"]) is int and 0<=record["retainedBytes"]<=TAIL_LIMIT,"invalid-retained")
+        c=record["classifications"]
+        require(isinstance(c,list) and all(isinstance(x,str) and x in CLASSES for x in c) and c==sorted(set(c)),"invalid-classifications")
+    else:raise DiagnosticFailure("invalid-event")
+    data=(json.dumps(record,separators=(",",":"),sort_keys=True)+"\n").encode("ascii")
+    require(len(data)<=1024,"record-size")
+    return data
+
+class SyntheticJournal:
+    """Exclusive append-only metadata journal inside a prevalidated work dir.
+
+    A supplied directory FD pins the exact namespace; neither this class nor
+    the tests establish that a live mount is authorized or durable.
+    """
+    def __init__(self,work_fd):
+        require(type(work_fd) is int and stat.S_ISDIR(os.fstat(work_fd).st_mode),"invalid-work-dir")
+        require(not os.listdir(work_fd),"nonempty-work-dir")
+        self.fd=os.open(JOURNAL_NAME,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_CLOEXEC,0o600,dir_fd=work_fd)
+        self.count=0;self.size=0;self.active=None;self.seen=set();self.failed=False
+        try:
+            st=os.fstat(self.fd)
+            require(stat.S_ISREG(st.st_mode) and st.st_nlink==1 and st.st_size==0,"invalid-journal")
+        except BaseException:
+            os.close(self.fd);self.fd=None
+            raise
+    def __enter__(self):return self
+    def __exit__(self,*args):self.close()
+    def close(self):
+        if self.fd is not None:
+            fd=self.fd;self.fd=None;os.close(fd)
+    def __call__(self,record):
+        require(self.fd is not None and not self.failed,"journal-closed-or-failed")
+        data=validate_record(record)
+        stage=record["stage"];event=record["event"]
+        if event=="start":require(self.active is None and stage not in self.seen,"stage-replay-or-overlap")
+        else:require(self.active==stage,"unmatched-stage-terminal")
+        require(self.count<MAX_RECORDS and self.size+len(data)<=MAX_JOURNAL_BYTES,"journal-bound")
+        try:
+            st=os.fstat(self.fd)
+            require(stat.S_ISREG(st.st_mode) and st.st_nlink==1 and st.st_size==self.size,"journal-drift")
+            written=0
+            while written<len(data):
+                n=os.write(self.fd,data[written:]);require(n>0,"journal-short-write");written+=n
+            os.fsync(self.fd)
+        except BaseException:
+            self.failed=True
+            raise
+        self.size+=len(data);self.count+=1
+        if event=="start":self.active=stage;self.seen.add(stage)
+        else:
+            self.active=None
+            if record["outcome"]!="succeeded":self.failed=True
