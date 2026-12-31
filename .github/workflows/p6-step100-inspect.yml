@@ -1,0 +1,63 @@
+name: P6 Step 100 read-only failed attempt inspection
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/p6-step100-inspect.yml'
+      - 'ops/step100_cpu.py'
+permissions: {}
+concurrency:
+  group: p6-step89-controlled
+  cancel-in-progress: false
+jobs:
+  plan:
+    if: github.repository_id == '1519147340' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      fingerprint: ${{ steps.plan.outputs.fingerprint }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: azure/login@a457da9ea143d694b1b9c7c869ebb04ebe844ef5
+        with:
+          client-id: ${{ secrets.P6_AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.P6_AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.P6_AZURE_SUBSCRIPTION_ID }}
+      - name: Validate exact failed attempt read-only inspection
+        id: plan
+        env:
+          P6_MODE: plan
+          TENANT: ${{ secrets.P6_AZURE_TENANT_ID }}
+          AZURE_CORE_OUTPUT: none
+        run: python3 -B ops/step100_cpu.py
+  apply:
+    needs: plan
+    if: github.repository_id == '1519147340' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && github.run_attempt == 1 && needs.plan.result == 'success'
+    environment: p6-diagnostic-write
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: azure/login@a457da9ea143d694b1b9c7c869ebb04ebe844ef5
+        with:
+          client-id: ${{ secrets.P6_AZURE_WRITE_CLIENT_ID }}
+          tenant-id: ${{ secrets.P6_AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.P6_AZURE_SUBSCRIPTION_ID }}
+      - name: Submit one CPU-only read-only inspection
+        env:
+          P6_MODE: apply
+          P6_PLAN_FINGERPRINT: ${{ needs.plan.outputs.fingerprint }}
+          TENANT: ${{ secrets.P6_AZURE_TENANT_ID }}
+          AZURE_CORE_OUTPUT: none
+        run: python3 -B ops/step100_cpu.py
