@@ -32,7 +32,7 @@ def examine_layer(raw):
             all_names.add(p)
             if posixpath.basename(p).startswith(".wh."):white.add(p)
             is_meta=bool(re.search(r"/[^/]+\.dist-info/METADATA$",p))
-            is_src=p=="opt/mkety-ltx/runner.py" or bool(re.search(r"(?:^|/)(?:ltx_core|ltx_pipelines)/(?:__init__|distilled)\.py$",p))
+            is_src=p in ("opt/mkety-ltx/runner.py","opt/mkety-ltx/benchmark_runtime.py") or bool(re.search(r"(?:^|/)(?:ltx_core|ltx_pipelines)/(?:__init__|distilled)\.py$",p))
             if not (is_meta or is_src):continue
             if not m.isfile() or not 0<m.size<=512*1024:continue
             f=t.extractfile(m);need(f is not None,"member read")
@@ -110,13 +110,15 @@ def main():
     need("-m" in literals and "ltx_pipelines." in literals and "distilled" in literals,"text inference entrypoint")
     print("PASS exact runner invokes Python module ltx_pipelines.distilled for text fixture",flush=True)
     for p,data in sources.items():
-        if p=="opt/mkety-ltx/runner.py":continue
+        if p in ("opt/mkety-ltx/runner.py","opt/mkety-ltx/benchmark_runtime.py"):continue
         imports=set()
         for n in ast.walk(ast.parse(data)):
             if isinstance(n,ast.Import):imports.update(x.name.split(".")[0] for x in n.names)
             if isinstance(n,ast.ImportFrom) and n.module and not n.level:imports.add(n.module.split(".")[0])
         safe=sorted(imports&MODULES)
         print("IMPORT observed "+("ltx_pipelines.distilled" if p.endswith("/distilled.py") else "package-init")+" allowlisted roots "+(",".join(safe) or "none")+" other count "+str(len(imports-MODULES)),flush=True)
+    from step104_smoke_compare import inspect_smoke
+    inspect_smoke(sources["opt/mkety-ltx/benchmark_runtime.py"],r)
     print("HOLD static metadata cannot identify exact ImportError symbol, verify binary ABI, or prove installed packages in unscanned layers",flush=True)
     print("PASS dependency audit completed without image execution, installs, GPU or new permission",flush=True)
 if __name__=="__main__":
