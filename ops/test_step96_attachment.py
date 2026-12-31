@@ -54,10 +54,19 @@ class AttachmentTests(unittest.TestCase):
     def test_failed_child(self):
         def factory(t):
             def run(*a,**kw):
+                for name in ("request-validation","cache-validation","source-validation","cuda-preflight"):
+                    with t.stage(name):pass
                 with t.stage("inference"):t.run([sys.executable,"-c","raise SystemExit(4)"],3)
             return run
         with self.assertRaises(DiagnosticFailure):self.invoke(self.bridge(factory))
         self.assertEqual(self.records[-1]["outcome"],"nonzero-exit")
+    def test_wrong_stage_order(self):
+        def factory(t):
+            def run(*a,**kw):
+                with t.stage("cache-validation"):pass
+            return run
+        with self.assertRaises(DiagnosticFailure):self.invoke(self.bridge(factory))
+        self.assertEqual(self.records,[])
     def test_absolute_deadline(self):
         tracker=DeadlineTracker(self.records.append,100.0)
         with patch("step96_attachment.time.monotonic",return_value=99.5):
