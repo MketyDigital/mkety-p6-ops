@@ -137,22 +137,37 @@ def inspect_contract(found):
     bf={x.name:x for x in bt.body if isinstance(x,ast.FunctionDef)}
     rf={x.name:x for x in rt.body if isinstance(x,ast.FunctionDef)}
     synth=bf["synthetic_a100"];execute=rf["execute"]
-    params=[x.arg for x in execute.args.posonlyargs+execute.args.args]
-    optional=len(execute.args.defaults)
+    import inspect
+    def signature(fn):
+        a=fn.args;pos=a.posonlyargs+a.args
+        defaults=[inspect.Parameter.empty]*(len(pos)-len(a.defaults))+[None]*len(a.defaults)
+        ps=[inspect.Parameter(x.arg,inspect.Parameter.POSITIONAL_ONLY if i<len(a.posonlyargs) else inspect.Parameter.POSITIONAL_OR_KEYWORD,default=defaults[i]) for i,x in enumerate(pos)]
+        if a.vararg:ps.append(inspect.Parameter(a.vararg.arg,inspect.Parameter.VAR_POSITIONAL))
+        ps.extend(inspect.Parameter(x.arg,inspect.Parameter.KEYWORD_ONLY,default=inspect.Parameter.empty if d is None else None) for x,d in zip(a.kwonlyargs,a.kw_defaults))
+        if a.kwarg:ps.append(inspect.Parameter(a.kwarg.arg,inspect.Parameter.VAR_KEYWORD))
+        return inspect.Signature(ps)
+    sig=signature(execute);params=list(sig.parameters)
     calls=[x for x in ast.walk(synth) if isinstance(x,ast.Call) and call_name(x.func).rsplit(".",1)[-1]=="execute"]
     need(len(calls)==1,"unique runner execute call")
-    call=calls[0]
-    kwargs=[x.arg for x in call.keywords]
+    call=calls[0];kwargs=[x.arg for x in call.keywords]
     need(None not in kwargs and not any(isinstance(x,ast.Starred) for x in call.args),"opaque execute signature")
-    supplied=set(params[:len(call.args)])|set(kwargs)
-    require_args=set(params[:len(params)-optional])
-    need(len(call.args)<=len(params) and set(kwargs)<=set(params) and len(supplied)==len(call.args)+len(kwargs) and require_args<=supplied,"synthetic execute argument contract mismatch")
+    # Print only fixed structural identifiers (not arguments, literals or code).
+    known={"work","models","cache_loader","weights_loader","weight_loader","loader","load_weights","model_loader","verified_loader","cache_root"}
+    def ident(name):return name if name in known else "other"
+    print("CONTRACT runner params "+",".join(ident(x)+":"+sig.parameters[x].kind.name for x in params),flush=True)
+    print("CONTRACT execute positional count "+str(len(call.args))+" keyword names "+",".join(ident(x) for x in kwargs),flush=True)
+    # Verify import resolution, not just a coincidentally named function.
+    direct=any(isinstance(x,ast.ImportFrom) and x.module=="runner" and any(y.name=="execute" and (y.asname or y.name)==call_name(call.func) for y in x.names) for x in bt.body)
+    qualified=any(isinstance(x,ast.Import) and any(y.name=="runner" and (y.asname or y.name)+".execute"==call_name(call.func) for y in x.names) for x in bt.body)
+    print("CONTRACT direct or qualified runner import "+str(direct or qualified),flush=True)
+    need(direct or qualified,"runner execute import binding unresolved")
+    try:bound=sig.bind(*call.args,**{x.arg:x.value for x in call.keywords}).arguments
+    except TypeError:raise SystemExit("BLOCKED actual synthetic execute signature mismatch") from None
     print("PASS synthetic entrypoint and runner execute signature compatible",flush=True)
     dumps=[x for x in ast.walk(synth) if isinstance(x,ast.Call) and call_name(x.func)=="json.dump"]
     need(len(dumps)==1 and dumps[0].lineno<call.lineno,"request persistence sequence")
     print("PASS request write precedes runner invocation; no inference implied by request file",flush=True)
     callback=params[-1] if len(params)==3 else None
-    bound=dict(zip(params,call.args))|{x.arg:x.value for x in call.keywords}
     target=bound.get(callback)
     callback_name=call_name(target) if target is not None else ""
     print("CONTRACT synthetic cache callback supplied "+str(bool(callback and target is not None)),flush=True)
@@ -160,8 +175,10 @@ def inspect_contract(found):
         f=bf[callback_name]
         callback_calls=[x for x in ast.walk(execute) if isinstance(x,ast.Call) and call_name(x.func)==callback]
         need(len(callback_calls)==1,"unique cache callback invocation")
-        n=len(f.args.posonlyargs+f.args.args);cc=callback_calls[0];required=n-len(f.args.defaults)
-        need(not cc.keywords and required<=len(cc.args)<=n,"cache callback call shape mismatch")
+        cc=callback_calls[0]
+        need(all(x.arg is not None for x in cc.keywords) and not any(isinstance(x,ast.Starred) for x in cc.args),"opaque cache callback shape")
+        try:signature(f).bind(*cc.args,**{x.arg:x.value for x in cc.keywords})
+        except TypeError:raise SystemExit("BLOCKED actual cache callback signature mismatch") from None
         print("PASS supplied cache callback resolves to in-image function with compatible arity",flush=True)
         hashes=sum(isinstance(x,ast.Call) and call_name(x.func).rsplit(".",1)[-1] in ("digest","file_digest","sha256") for x in ast.walk(f))
         print("CACHE callback source lines "+str(f.lineno)+"-"+str(f.end_lineno)+" hash-like calls "+str(hashes)+"; not a throughput measurement",flush=True)
