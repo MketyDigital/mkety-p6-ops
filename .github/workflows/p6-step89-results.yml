@@ -118,33 +118,63 @@ jobs:
               def redirect_request(self,*args,**kwargs):return None
           opener=urllib.request.build_opener(NoRedirect())
           observed=False
-          for table in ("ContainerAppConsoleLogs","ContainerAppConsoleLogs_CL"):
-              query=(table+" | where TimeGenerated between (datetime("+(st-timedelta(seconds=30)).isoformat()+") .. datetime("+(en+timedelta(minutes=5)).isoformat()+"))"
-                  +" | extend Job=tostring(column_ifexists('JobName',column_ifexists('JobName_s',column_ifexists('ContainerJobName_s','')))), Replica=tostring(column_ifexists('ContainerGroupName',column_ifexists('ContainerGroupName_s',''))), Message=tostring(column_ifexists('Log',column_ifexists('Log_s','')))"
-                  +" | where Job == '"+execution+"' or Replica == '"+execution+"' or Replica startswith '"+execution+"-'"
-                  +" | summarize Linked=count(), Init=countif(Message == '"+init+"'), Main=countif(Message == '"+main+"')")
-              req=urllib.request.Request("https://api.loganalytics.azure.com/v1"+env+"/query",method="POST",headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"},data=json.dumps({"query":query}).encode())
+          # Try resource contexts separately. The workspace fallback uses only an
+          # already-authorized workspace, discovered from the existing diagnostic setting.
+          endpoints=[("job","https://api.loganalytics.azure.com/v1"+root+cpu+"/query"),
+                     ("environment","https://api.loganalytics.azure.com/v1"+env+"/query")]
+          def optional_arm(path,api):
+              p=subprocess.run(["az","rest","--method","get","--url","https://management.azure.com"+path+"?api-version="+api,"--subscription",sub,"--only-show-errors","-o","json"],capture_output=True,text=True,timeout=30)
+              if p.returncode:return None
+              try:return json.loads(p.stdout)
+              except ValueError:return None
+          ds=optional_arm(env+"/providers/Microsoft.Insights/diagnosticSettings/mkety-ltx-diagnostics","2021-05-01-preview")
+          wid=(ds or {}).get("properties",{}).get("workspaceId","")
+          wp=r"/subscriptions/"+re.escape(sub)+r"/resourceGroups/[^/]+/providers/Microsoft.OperationalInsights/workspaces/[^/]+"
+          if re.fullmatch(wp,wid,re.I):
+              ws=optional_arm(wid,"2023-09-01")
+              customer=(ws or {}).get("properties",{}).get("customerId","")
+              if re.fullmatch(r"[0-9a-fA-F-]{36}",customer):
+                  endpoints.append(("workspace","https://api.loganalytics.azure.com/v1/workspaces/"+customer+"/query"))
+          print("LOG CONTEXTS "+",".join(x[0] for x in endpoints),flush=True)
+          def query_logs(url,query,label,columns):
+              req=urllib.request.Request(url,method="POST",headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"},data=json.dumps({"query":query}).encode())
               try:
                   with opener.open(req,timeout=40) as resp:
                       raw=resp.read(1000001)
                       require(len(raw)<=1000000,"unexpected logs response size")
                       data=json.loads(raw)
               except urllib.error.HTTPError as exc:
-                  print("LOG QUERY "+table+" HTTP "+str(exc.code),flush=True);continue
+                  print("LOG QUERY "+label+" HTTP "+str(exc.code),flush=True);return None
               except (OSError,ValueError):
-                  print("LOG QUERY "+table+" unavailable",flush=True);continue
+                  print("LOG QUERY "+label+" unavailable",flush=True);return None
               if data.get("error"):
-                  print("LOG QUERY "+table+" incomplete",flush=True);continue
+                  print("LOG QUERY "+label+" incomplete",flush=True);return None
               tables=data.get("tables",[])
-              if len(tables)!=1:continue
+              if len(tables)!=1:return None
               tb=tables[0]
-              if [x.get("name") for x in tb.get("columns",[])]!=["Linked","Init","Main"] or len(tb.get("rows",[]))!=1:continue
+              if [x.get("name") for x in tb.get("columns",[])]!=columns or len(tb.get("rows",[]))!=1:return None
               row=tb["rows"][0]
-              if len(row)!=3 or any(type(x) is not int or x<0 for x in row):continue
-              print("LOG COUNTS "+table+" linked="+str(row[0])+" init="+str(row[1])+" main="+str(row[2]),flush=True)
-              if row[1:]==[1,1]:
-                  print("PASS linked fresh namespace creation and exact read-only approval/empty work console markers",flush=True)
-                  observed=True;break
+              if len(row)!=len(columns) or any(type(x) is not int or x<0 for x in row):return None
+              return row
+          window=" | where TimeGenerated between (datetime("+(st-timedelta(minutes=5)).isoformat()+") .. datetime("+(en+timedelta(minutes=20)).isoformat()+"))"
+          # The exact execution may appear in provider-specific metadata columns.
+          # Match metadata before counting fixed, exact console messages; no raw rows leave Azure.
+          linked=" | extend Metadata=tostring(pack_all()) | where Metadata matches regex @'(^|[^a-zA-Z0-9-])"+execution+"($|[^a-zA-Z0-9]|-)'"
+          for label,url in endpoints:
+              for table in ("ContainerAppConsoleLogs","ContainerAppConsoleLogs_CL"):
+                  query=(table+window+linked+" | extend Message=tostring(column_ifexists('Log',column_ifexists('Log_s','')))"
+                      +" | summarize Linked=count(), Init=countif(Message == '"+init+"'), Main=countif(Message == '"+main+"')")
+                  row=query_logs(url,query,label+"/"+table,["Linked","Init","Main"])
+                  if row is None:continue
+                  print("LOG COUNTS "+label+"/"+table+" linked="+str(row[0])+" init="+str(row[1])+" main="+str(row[2]),flush=True)
+                  if row[1:]==[1,1]:
+                      print("PASS linked fresh namespace creation and exact read-only approval/empty work console markers",flush=True)
+                      observed=True;break
+              if observed:break
+          if not observed:
+              for label,url in endpoints:
+                  row=query_logs(url,"ContainerAppSystemLogs"+window+linked+" | summarize Linked=count()",label+"/system",["Linked"])
+                  if row is not None:print("SYSTEM COUNTS "+label+" linked="+str(row[0]),flush=True)
           if not observed:raise SystemExit("BLOCKED linked console evidence unavailable or not unique; do not repeat CPU execution")
           print("PASS Step 89 fresh CPU seed evidence; no GPU dispatch",flush=True)
           PY
