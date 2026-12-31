@@ -32,6 +32,16 @@ def inspect_env(source):
         if isinstance(n,ast.BinOp) and isinstance(n.op,ast.BitOr):
             l=resolve(n.left,depth+1);r=resolve(n.right,depth+1)
             return None if l is None or r is None else l|r
+        if isinstance(n,ast.Call) and label(n.func)=="dict" and len(n.args)<=1:
+            out=resolve(n.args[0],depth+1) if n.args else {}
+            if out is None:return None
+            for kw in n.keywords:
+                if kw.arg is None:
+                    more=resolve(kw.value,depth+1)
+                    if more is None:return None
+                    out.update(more)
+                else:out[kw.arg]=kw.value.value if isinstance(kw.value,ast.Constant) and isinstance(kw.value.value,str) else None
+            return out
         if isinstance(n,ast.Dict):
             out={}
             for k,v in zip(n.keys,n.values):
@@ -68,6 +78,11 @@ def inspect_env(source):
                 # Recognize only exact os.environ.copy() (all inherited keys).
                 inherited=isinstance(target,ast.Call) and label(target.func)=="os.environ.copy" and not target.args and not target.keywords
                 print("ENV launch uses complete os.environ.copy "+str(inherited),flush=True)
+                allowed={"dict","os.environ.copy","os.environ.get","os.getenv","os.environ.items","os.environ.keys"}
+                calls=[label(x.func) for x in ast.walk(target) if isinstance(x,ast.Call)]
+                print("ENV launch call shapes "+",".join(x if x in allowed else "other" for x in calls),flush=True)
+                funcs=[x for x in tree.body if isinstance(x,ast.FunctionDef)]
+                print("ENV local function call match "+str(any(label(x.func)==fn.name for x in ast.walk(target) if isinstance(x,ast.Call) for fn in funcs)),flush=True)
                 types={type(x).__name__ for x in ast.walk(target)}
                 print("ENV launch expression node types "+",".join(sorted(types)),flush=True)
             launches.append((call,n.lineno,env))
