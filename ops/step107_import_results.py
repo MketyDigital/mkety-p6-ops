@@ -80,6 +80,32 @@ def main():
         rr=query("ContainerAppSystemLogs"+window+" | where "+predicate+" | summarize Count=count(), First=min(TimeGenerated), Last=max(TimeGenerated)",["Count","First","Last"])
         if rr and len(rr)==1 and type(rr[0][0]) is int and rr[0][0]>0:
             print("EVENT "+label+" count="+str(rr[0][0])+" first="+ts(rr[0][1]).isoformat()+" last="+ts(rr[0][2]).isoformat(),flush=True)
+    # Query fixed startup assertions independently of full console retrieval.
+    # Never expose arbitrary source lines, identifiers or tracebacks.
+    console="ContainerAppConsoleLogs"+window+" | extend Message=tostring(column_ifexists('Log',column_ifexists('Log_s','')))"
+    columns=["Linked","ParentPathGuard","ParentUidGuard","ParentFdGuard","Assertion","Isolation","ProbeRecords","Blocked"]
+    assertion="assert not any(os.path.exists(p) for p in ('/models','/work','/approval','/attempts'))"
+    escaped=assertion.replace("'","\\'")
+    checks=" | summarize Linked=count(), ParentPathGuard=countif(Message contains '"+escaped+"'), ParentUidGuard=countif(Message contains 'assert os.geteuid()==10001'), ParentFdGuard=countif(Message contains 'assert 3<=limit<=1048576'), Assertion=countif(Message contains 'AssertionError'), Isolation=countif(Message == 'PASS CPU IMPORT PROBE ISOLATION'), ProbeRecords=countif(Message startswith 'IMPORT_PROBE '), Blocked=countif(Message == 'BLOCKED CPU IMPORT PROBE; NO RAW DATA')"
+    rr=query(console+checks,columns)
+    if rr is not None and len(rr)==1 and all(type(v) is int and v>=0 for v in rr[0]):
+        print("STARTUP "+json.dumps(dict(zip(columns,rr[0])),sort_keys=True,separators=(",",":")),flush=True)
+    else:print("STARTUP fixed assertion counts unavailable",flush=True)
+    # Execution API omits mounts on some versions. Report presence only;
+    # omission is not proof of absence within the actual container.
+    ct=g.container(n)
+    mounts=ct.get("volumeMounts")
+    if isinstance(mounts,list):
+        paths=[m.get("mountPath") for m in mounts if isinstance(m,dict)]
+        print("MOUNTS execution metadata count="+str(len(mounts))+" model="+str("/models" in paths)+" work="+str("/work" in paths)+" approval="+str("/approval" in paths)+" other="+str(sum(v not in ("/models","/work","/approval") for v in paths)),flush=True)
+    else:print("MOUNTS execution metadata unavailable; absence not established",flush=True)
+    original=g.container(loader).get("volumeMounts",[])
+    volumes=g.template(loader).get("volumes",[])
+    need(len(original)==len(volumes)==1 and original[0].get("mountPath")=="/models" and original[0].get("volumeName")==volumes[0].get("name") and volumes[0].get("storageName")=="ltx-models" and volumes[0].get("storageType")=="AzureFile","original CPU model mount")
+    alias=g.arm_get(g.ENV+"/storages/ltx-models")
+    af=g.prop(alias).get("azureFile",{})
+    need(af.get("accessMode")=="ReadOnly" and af.get("accountName")=="mketymodelsprod" and af.get("shareName")=="models" and not af.get("accountKey"),"original read-only model alias")
+    print("PASS original CPU template retains only its existing read-only model alias",flush=True)
     # Parent runs a fixed seven-line bootstrap. A traceback at its early
     # lines can distinguish inherited paths from import failure.
     # Never emit traceback messages or arbitrary source text.
