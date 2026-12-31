@@ -81,3 +81,4 @@ def inspect_preview(job):
     print("PASS exact v3 GPU bootstrap preview compiled; original isolation and parent/child AST reversible",flush=True)
     print("PLAN GPU preview command bytes "+str(len(source.encode()))+" sha256 "+payload(candidate),flush=True)
     print("HOLD no live attachment, mount update, API write, seed acceptance or GPU dispatch authorized by preview",flush=True)
+    return source
