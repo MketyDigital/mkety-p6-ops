@@ -28,7 +28,14 @@ def isolate(gpu):
     need(hashlib.sha256(source.encode()).hexdigest()==FILTER_SOURCE_SHA,"exact filter source identity")
     parsed=ast.parse(source)
     need(len(parsed.body)==1 and ast.dump(parsed.body[0],include_attributes=False)==ast.dump(f[0],include_attributes=False),"filter extraction equality")
-    names={x.get_name() for x in symtable.symtable(source,"<filter>","exec").get_children()[0].get_symbols() if x.is_global() and x.is_referenced()}
+    # Conservative lexical check in addition to the exact pinned source digest.
+    # Avoid interpreter-specific symbol-table scope classification.
+    nodes=list(ast.walk(parsed))
+    local={x.id for x in nodes if isinstance(x,ast.Name) and isinstance(x.ctx,ast.Store)}
+    local.update(x.arg for x in nodes if isinstance(x,ast.arg))
+    local.update(x.name for x in nodes if isinstance(x,(ast.FunctionDef,ast.AsyncFunctionDef,ast.ClassDef,ast.ExceptHandler)) and x.name)
+    need(not any(isinstance(x,(ast.Global,ast.Nonlocal,ast.Import,ast.ImportFrom)) for x in nodes),"filter unsupported binding")
+    names={x.id for x in nodes if isinstance(x,ast.Name) and isinstance(x.ctx,ast.Load)}-local
     need(names<=set(dir(builtins))|{"ctypes","errno","os","socket"},"filter dependency boundary")
     print("FILTER exact original source SHA256 "+hashlib.sha256(source.encode()).hexdigest(),flush=True)
     return source
