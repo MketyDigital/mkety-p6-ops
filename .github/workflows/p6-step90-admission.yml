@@ -111,7 +111,8 @@ jobs:
               need(sp.get("publicNetworkAccess")=="Disabled" and sp.get("allowSharedKeyAccess") is False,"storage network or key posture")
               pe=sp.get("privateEndpointConnections",[])
               need(any(p(x).get("privateLinkServiceConnectionState",{}).get("status")=="Approved" for x in pe),"storage private endpoint approval")
-              if sp.get("isSmbOAuthEnabled") is not True and sp.get("azureFilesIdentityBasedAuthentication",{}).get("isSmbOAuthEnabled") is not True:pending.append(account+" SMB OAuth field not confirmed")
+              if sp.get("azureFilesIdentityBasedAuthentication",{}).get("smbOAuthSettings",{}).get("isSmbOAuthEnabled") is not True:pending.append(account+" SMB OAuth field not confirmed")
+              else:print("PASS "+account+" SMB OAuth enabled and private/keyless posture",flush=True)
               principal=ei[ident[alias]].get("principalId")
               if not principal or not exact_role(scope,principal,"a235d3ee-5935-4cfb-8cc5-a3303ad5995e"):pending.append(account+" exact mount role not confirmed")
           ar=get(acr,"2025-11-01",True)
@@ -135,7 +136,45 @@ jobs:
               need(x.get("currentValue")==0 and isinstance(x.get("limit"),(float,int)) and x["limit"]>=1,label+" A100 not idle or capacity unavailable")
               print("PASS "+label+" A100 usage 0 / "+str(x["limit"]),flush=True)
           check_quota(get(env+"/usages","2025-01-01",True),"environment")
-          check_quota(get(base+"/providers/Microsoft.App/locations/westus3/usages","2026-01-01",True),"regional")
+          regional=get(base+"/providers/Microsoft.App/locations/westus3/usages","2026-01-01",True)
+          # Consumption A100 quota is environment-scoped, not dedicated regional quota.
+          if regional is not None and not regional.get("nextLink"):
+              print("INFO regional quota returned; dedicated quota not used for serverless admission",flush=True)
+          else:print("INFO regional usage unavailable; not the serverless quota authority",flush=True)
+          for kind in ("jobs","containerApps"):
+              rows=get(rg+"/providers/Microsoft.App/"+kind,"2026-01-01",True)
+              if rows is None or rows.get("nextLink"):
+                  pending.append(kind+" scoped inventory unavailable");continue
+              bound=[x for x in rows.get("value",[]) if (p(x).get("environmentId") or p(x).get("managedEnvironmentId") or "").lower()==env.lower()]
+              if kind=="jobs":
+                  need({cpu.lower(),gpu.lower()}<={x.get("id","").lower() for x in bound},"expected jobs absent from environment inventory")
+                  for x in bound:
+                      if x.get("id","").lower() in {cpu.lower(),gpu.lower()}:continue
+                      h=get(x["id"]+"/executions","2026-01-01",True)
+                      if not h or h.get("nextLink"):pending.append("other isolated job execution inventory unavailable");continue
+                      need(all(p(y).get("status") in {"Succeeded","Failed","Stopped","Canceled","Cancelled"} for y in h.get("value",[])),"another isolated job nonterminal")
+              else:
+                  need(not any(p(x).get("workloadProfileName")==profile for x in bound),"unexpected isolated A100 app")
+              print("PASS scoped isolated "+kind+" inventory count "+str(len(bound)),flush=True)
+          # The earlier proposed failure-tail wrapper was not recovered.
+          # This candidate deliberately changes only namespace binding.
+          import ast
+          source=main(g)["args"][0]
+          tree=ast.parse(source)
+          literals=[x for x in ast.walk(tree) if isinstance(x,ast.Constant) and isinstance(x.value,str) and "def restrict_local():" in x.value]
+          need(len(literals)==1 and literals[0].value.count(old)==1 and source.count(old)==1,"recovered nested scope count")
+          new="mkety-synthetic-a100-20261231-v2"
+          updated=source.replace(old,new)
+          inner=literals[0].value.replace(old,new)
+          compile(updated,"gpu-bootstrap","exec");compile(inner,"gpu-child","exec")
+          planned=json.loads(json.dumps(t))
+          planned["containers"][0]["args"]=[updated]
+          for x in planned["containers"][0]["volumeMounts"]:
+              if x.get("mountPath") in {"/approval","/work"}:
+                  need(x.get("subPath","").count(old)==1,"scope replacement")
+                  x["subPath"]=x["subPath"].replace(old,new)
+          need(planned["containers"][0].get("image")==image and planned["containers"][0]["resources"]==r,"plan resource drift")
+          print("PASS compiled namespace-only GPU recovery candidate; command/args SHA256 "+ph(planned["containers"][0]),flush=True)
           # Aggregate cost visibility is not an execution-level meter receipt.
           # No subscription billing values are printed to the public repository.
           body={"type":"ActualCost","timeframe":"Custom","timePeriod":{"from":"2026-12-30T00:00:00Z","to":"2026-12-31T23:59:59Z"},"dataset":{"granularity":"Daily","aggregation":{"totalCost":{"name":"PreTaxCost","function":"Sum"}},"filter":{"dimensions":{"name":"ResourceId","operator":"In","values":[gpu]}}}}
