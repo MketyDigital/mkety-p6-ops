@@ -1,4 +1,5 @@
 import json
+import hashlib
 import sys
 import unittest
 import os
@@ -7,7 +8,7 @@ import tempfile
 import time
 from pathlib import Path
 from unittest.mock import patch
-from step94_diagnostic import DiagnosticFailure,run_bounded,TAIL_LIMIT,SyntheticJournal,JOURNAL_NAME
+from step94_diagnostic import DiagnosticFailure,run_bounded,TAIL_LIMIT,SyntheticJournal,JOURNAL_NAME,StageTracker
 class Tests(unittest.TestCase):
     def run_case(self,program,seconds=3,stage="inference"):
         records=[]
@@ -111,4 +112,59 @@ class Tests(unittest.TestCase):
                         with self.assertRaises(OSError):journal({"stage":"inference","event":"start"})
                     with self.assertRaises(DiagnosticFailure):journal({"stage":"encode","event":"start"})
             finally:os.close(fd)
+    def test_journal_bound_to_preexisting_request(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            raw=b'{"fixture":"private-fixture-text"}'
+            (Path(tmp)/"request.json").write_bytes(raw)
+            fd=os.open(tmp,os.O_RDONLY|os.O_DIRECTORY)
+            try:
+                with self.assertRaises(DiagnosticFailure):SyntheticJournal(fd,request_sha256="0"*64)
+                self.assertFalse((Path(tmp)/JOURNAL_NAME).exists())
+                with SyntheticJournal(fd,request_sha256=hashlib.sha256(raw).hexdigest()) as journal:
+                    tracker=StageTracker(journal)
+                    with tracker.stage("request-validation"):pass
+                    with tracker.stage("inference"):tracker.run([sys.executable,"-c","print('private-fixture-text')"],3)
+                self.assertEqual((Path(tmp)/"request.json").read_bytes(),raw)
+                self.assertNotIn("private-fixture-text",(Path(tmp)/JOURNAL_NAME).read_text())
+            finally:os.close(fd)
+    def test_request_symlink_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp)/"request.json").symlink_to("/dev/null")
+            fd=os.open(tmp,os.O_RDONLY|os.O_DIRECTORY)
+            try:
+                with self.assertRaises(OSError):SyntheticJournal(fd,request_sha256="0"*64)
+                self.assertFalse((Path(tmp)/JOURNAL_NAME).exists())
+            finally:os.close(fd)
+    def test_stage_tracker_success_and_failure(self):
+        records=[];tracker=StageTracker(records.append)
+        with tracker.stage("inference"):tracker.run([sys.executable,"-c","print('ok')"],3)
+        self.assertEqual(len(records),2)
+        self.assertEqual(records[-1]["outcome"],"succeeded")
+        with self.assertRaises(DiagnosticFailure):
+            with tracker.stage("encode"):tracker.run([sys.executable,"-c","raise SystemExit(2)"],3)
+        self.assertEqual(len(records),4)
+        self.assertEqual(records[-1]["outcome"],"nonzero-exit")
+        self.assertEqual(records[-1]["exit"],2)
+    def test_stage_tracker_validation_exception_preserved(self):
+        records=[];tracker=StageTracker(records.append)
+        with self.assertRaisesRegex(ValueError,"private-fixture-text"):
+            with tracker.stage("cache-validation"):raise ValueError("private-fixture-text")
+        self.assertEqual(records[-1]["outcome"],"failed")
+        self.assertNotIn("private-fixture-text",json.dumps(records))
+    def test_stage_tracker_encode_postprocessing_failure(self):
+        records=[];tracker=StageTracker(records.append)
+        with self.assertRaises(OSError):
+            with tracker.stage("encode"):
+                tracker.run([sys.executable,"-c","print('ok')"],3)
+                raise OSError("private-fixture-text")
+        self.assertEqual(records[-1]["outcome"],"failed")
+        self.assertEqual(records[-1]["exit"],0)
+        self.assertNotIn("private-fixture-text",json.dumps(records))
+    def test_stage_tracker_rejects_missing_or_out_of_stage_child(self):
+        records=[];tracker=StageTracker(records.append)
+        with self.assertRaises(DiagnosticFailure):tracker.run([sys.executable,"-c","print('ok')"],3)
+        self.assertEqual(records,[])
+        with self.assertRaises(DiagnosticFailure):
+            with tracker.stage("inference"):pass
+        self.assertEqual(records[-1]["outcome"],"failed")
 if __name__=="__main__":unittest.main()
