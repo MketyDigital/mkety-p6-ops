@@ -461,7 +461,7 @@ def main():
     fn=funcs[0]
     strings={n.value for n in ast.walk(fn) if isinstance(n,ast.Constant) and isinstance(n.value,str)}
     print("COMMAND exact pinned runner command-builder lines "+str(fn.lineno)+"-"+str(fn.end_lineno),flush=True)
-    for flag in ("--offload","--quantization","--quantization-kind","--quantization-policy","--compile","--compile-transformer","--diffvae-optimization","--enhance-prompt","--marking","--watermark"):
+    for flag in ("--offload","--quantization","--quantization-kind","--quantization-policy","--compile","--compile-transformer","--diffvae-optimization","--enhance-prompt","--marking","--watermark","--marker-root-path","--video-marker","--audio-marker"):
         print("COMMAND literal flag "+flag+" "+("present" if flag in strings else "absent"),flush=True)
     pairs=[]
     for n in ast.walk(fn):
