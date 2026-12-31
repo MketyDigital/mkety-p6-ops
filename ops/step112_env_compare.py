@@ -65,6 +65,9 @@ def inspect_env(source):
             if env is None and len(n.args)>=3:
                 target=n.args[2]
                 if isinstance(target,ast.Name) and len(binds.get(target.id,[]))==1:target=binds[target.id][0]
+                # Recognize only exact os.environ.copy() (all inherited keys).
+                inherited=isinstance(target,ast.Call) and label(target.func)=="os.environ.copy" and not target.args and not target.keywords
+                print("ENV launch uses complete os.environ.copy "+str(inherited),flush=True)
                 types={type(x).__name__ for x in ast.walk(target)}
                 print("ENV launch expression node types "+",".join(sorted(types)),flush=True)
             launches.append((call,n.lineno,env))
