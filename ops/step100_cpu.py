@@ -77,7 +77,7 @@ def state():
     b.alias(gm,"/work","ltx-attempts",SCOPE+"/work")
     ro=b.storage("ltx-synthetic-approval","ReadOnly")
     need(b.prop(e).get("provisioningState")=="Succeeded" and b.prop(e).get("vnetConfiguration",{}).get("internal") is True,"environment")
-    usage=b.arm(b.ENV+"/usages","2025-01-01")
+    usage=b.cli(["rest","--method","get","--url","https://management.azure.com"+b.ENV+"/usages?api-version=2025-01-01","--subscription",b.SUB])
     rows=[x for x in usage.get("value",[]) if "a100" in json.dumps(x.get("name",{})).lower() and "consumption" in json.dumps(x.get("name",{})).lower()]
     need(not usage.get("nextLink") and len(rows)==1 and rows[0].get("currentValue")==0,"A100 not idle")
     need(cc.get("command")==["python3","-u","-c"] and cc.get("resources",{}).get("cpu")==0.5 and cc.get("resources",{}).get("memory")=="1Gi" and not cc.get("resources",{}).get("gpu") and not cc.get("env"),"CPU profile")
