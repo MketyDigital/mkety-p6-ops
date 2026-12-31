@@ -1,0 +1,24 @@
+name: P6 Step 106 portable filter source checks
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/p6-step106-filter-tests.yml'
+      - 'ops/test_step106_filter_source.py'
+      - 'ops/step104_cpu_preview.py'
+permissions:
+  contents: read
+jobs:
+  unit:
+    if: github.repository_id == '1519147340' && github.ref == 'refs/heads/main'
+    strategy:
+      matrix:
+        python: ['3.10', '3.12', '3.14']
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Verify portable extraction in clean Python container
+        run: docker run --rm --network none -v "$PWD/ops:/ops:ro" "python:${{ matrix.python }}-slim" python -B -m unittest discover -s /ops -p test_step106_filter_source.py -v
