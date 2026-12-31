@@ -7,6 +7,7 @@ PROBE=g.RG+"/providers/Microsoft.App/jobs/mkety-ltx-marking-loader"
 GPU_SHA="5a3ff17656fe971e608579e5eee26d951caa5b9b3434ace7f1994a3407aa5146"
 CPU_SHA="e5bee9f9a14c64987b64fcd4cdb0d6a176c6ebb8eee05365934c8729eb0b23d9"
 PROBE_SHA="63cd2d6a72e6b0f3214add0a581f6bd3f49925fdd10df1687c1da582d58e85f3"
+FILTER_SOURCE_SHA="85b20e1bf61abaac0e8118cf1ed1e8ee4c8aa7bb19b2f6a9aae142ad90d63518"
 need=g.require
 def get(path,api=g.API):
     need(path in (PROBE,PROBE+"/executions"),"CPU probe read scope")
@@ -24,7 +25,7 @@ def isolate(gpu):
     need(len(f)==1,"unique filter definition")
     source=ast.get_source_segment(hits[0],f[0])
     need(isinstance(source,str) and source.startswith("def restrict_local():") and 0<len(source.encode())<16384,"filter source boundary")
-    need(hashlib.sha256(source.encode()).hexdigest()=="85b20e1bf61abaac0e8118cf1ed1e8ee4c8aa7bb19b2f6a9aae142ad90d63518","exact filter source identity")
+    need(hashlib.sha256(source.encode()).hexdigest()==FILTER_SOURCE_SHA,"exact filter source identity")
     parsed=ast.parse(source)
     need(len(parsed.body)==1 and ast.dump(parsed.body[0],include_attributes=False)==ast.dump(f[0],include_attributes=False),"filter extraction equality")
     names={x.get_name() for x in symtable.symtable(source,"<filter>","exec").get_children()[0].get_symbols() if x.is_global() and x.is_referenced()}
