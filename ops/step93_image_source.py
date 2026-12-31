@@ -458,6 +458,8 @@ def main():
     inspect_integration(found)
     from step96_attachment import inspect_attachment
     inspect_attachment(found)
+    from step97_preview import inspect_preview
+    inspect_preview(job)
     print("PASS bounded pinned-image static source analysis; no image execution, GPU, raw source or permission changes",flush=True)
 if __name__=="__main__":
     try:main()
