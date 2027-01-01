@@ -1,0 +1,72 @@
+name: P6 Step 166 consolidated repair verification
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/p6-step166-consolidated-check.yml'
+      - 'ops/step166_owner_consolidated.py'
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository_id == '1519147340' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Verify exact build context and exercise actual offline wheel install in disposable fixture
+        run: |
+          python3 -B - <<'PY'
+          import sys,tempfile,subprocess
+          from pathlib import Path
+          from types import SimpleNamespace
+          sys.path.insert(0,"ops")
+          import step166_owner_consolidated as w
+          with tempfile.TemporaryDirectory() as t:
+              root=Path(t);ctx=w.prepare(root)
+              assert len(list(ctx.iterdir()))==10
+              sys.path.insert(0,str(root))
+              import step166_dependency_bundle as b
+              import step151_repair_smoke as smoke
+              import yaml
+              assert len(smoke.TARGETS)==29
+              add=b.wheels(ctx)
+              assert set(add)=={"requests","charset-normalizer","urllib3"}
+              base={"certifi":["2025.8.3",[]],"idna":["3.10",[]],"fixture":["1",["requests>=2"]]}
+              after,old,new=b.plan(base,add)
+              assert len(old)==1 and not new
+              for bad in [dict(base, idna=["1",[]]),dict(base, requests=["1",[]]),dict(base,fixture=["1",["urllib3<2"]])]:
+                  try:b.plan(bad,add)
+                  except ValueError:pass
+                  else:raise AssertionError("closure guard")
+              task=yaml.safe_load(w.TASK);a,p=task["steps"]
+              assert a["env"]==["DOCKER_BUILDKIT=1"] and a["retries"]==0 and p["when"]==["repair"]
+              assert p["push"]==["$Registry/studio-ltx-runtime:"+w.TAG]
+              assert (ctx/"Dockerfile").read_text().count("RUN --network=none")==2
+              assert w.build_command(ctx,w.TAG,"fixture-sub")[:3]==["az","acr","run"]
+              def run(argv):subprocess.run(argv,check=True,timeout=60)
+              # Fixture-only dependency packages, not uploaded to ACR.
+              fixture=root/"fixture";fixture.mkdir()
+              run([sys.executable,"-m","pip","download","--no-deps","--only-binary=:all:","--index-url","https://pypi.org/simple","--dest",str(fixture),"packaging==25.0","certifi==2025.8.3","idna==3.10"])
+              run([sys.executable,"-m","venv",str(root/"venv")])
+              py=str(root/"venv/bin/python")
+              run([py,"-m","pip","install","--no-index","--no-deps",*map(str,sorted(fixture.glob("*.whl")))])
+              run([py,"-B",str(ctx/"step166_dependency_bundle.py"),"before",str(ctx)])
+              req=ctx/"requirements-fixture.txt"
+              req.write_text("".join(n+"=="+v[0]+" --hash=sha256:"+v[2]+"\n" for n,v in sorted(b.PINS.items())))
+              run([py,"-m","pip","--disable-pip-version-check","install","--no-index","--no-deps","--no-compile","--require-hashes","--find-links",str(ctx),"-r",str(req)])
+              run([py,"-B",str(ctx/"step166_dependency_bundle.py"),"after",str(ctx)])
+              run([py,"-m","pip","check"])
+              run([py,"-B","-c","import requests, urllib3, charset_normalizer; assert requests.Session(); assert urllib3.PoolManager(); assert charset_normalizer.from_bytes(b'fixture').best() is not None; print('PASS requests and both support imports and basic local API fixture')"])
+          expected={"ds1":"Failed","ds2":"Succeeded","ds3":"Succeeded","ds4":"Failed","ds5":"Succeeded","ds6":"Failed","ds7":"Failed","ds8":"Succeeded","ds9":"Succeeded","dsa":"Succeeded","dsb":"Failed","dsc":"Failed"}
+          rows=[{"runId":k,"status":v} for k,v in expected.items()]
+          def check(r,t):w.prior_history(SimpleNamespace(REPO="studio-ltx-runtime",az=lambda args:r if "list-runs" in args else t),"fixture-sub",w.TAG)
+          check(rows,[])
+          for r,t in [(rows+[{"runId":"dsd","status":"Queued"}],[]),(rows,[w.TAG]),(rows,["p6-requests-2342-fd5ca5f-v2"])]:
+              try:check(r,t)
+              except SystemExit:pass
+              else:raise AssertionError("replay guard")
+          print("PASS consolidated wheel install fixture, full metadata-delta gate, exact BuildKit context and replay guards; no Azure or private image build")
+          PY
