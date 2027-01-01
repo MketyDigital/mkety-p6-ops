@@ -1,0 +1,57 @@
+name: P6 Step 164 BuildKit task verification
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/p6-step164-buildkit-check.yml'
+      - 'ops/step164_owner_buildkit.py'
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository_id == '1519147340' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Verify immutable context and BuildKit task guards without Azure
+        run: |
+          python3 -B - <<'PY'
+          import sys,tempfile,yaml
+          from pathlib import Path
+          from types import SimpleNamespace
+          sys.path.insert(0,"ops")
+          import step164_owner_buildkit as w
+          with tempfile.TemporaryDirectory() as t:
+              root=Path(t); ctx=w.prepare(root)
+              assert len(list(ctx.iterdir()))==8
+              assert (ctx/"Dockerfile").read_bytes()==(root/"step151_requests_candidate.Dockerfile").read_bytes()
+              assert (ctx/"Dockerfile").read_text().count("RUN --network=none")==2
+              v=yaml.safe_load((ctx/"acr-task.yaml").read_text())
+              assert v["version"]=="v1.1.0" and len(v["steps"])==2
+              b,p=v["steps"]
+              assert b["env"]==["DOCKER_BUILDKIT=1"] and b["retries"]==0 and not b["ignoreErrors"]
+              assert "--no-cache" in b["build"] and b["id"]=="repair"
+              assert p["when"]==["repair"] and p["push"]==["$Registry/studio-ltx-runtime:"+w.TAG] and not p["ignoreErrors"]
+              assert b["timeout"]+p["timeout"]==900
+              argv=w.build_command(ctx,w.TAG,"fixture-sub")
+              assert argv[:3]==["az","acr","run"] and argv[argv.index("--file")+1]=="acr-task.yaml" and argv[-1]==str(ctx.resolve())
+              assert "--no-wait" in argv and argv[argv.index("--timeout")+1]=="900"
+              assert w.CONFIRM=="BUILD-ONE-REQUESTS-REPAIR-BUILDKIT"
+              sys.path.insert(0,str(root))
+              import step149_requests_repair as wheel
+              import step151_repair_smoke as smoke
+              wheel.read_wheel(ctx/w.WHEEL)
+              assert len(smoke.TARGETS)==29
+          expected={"ds1":"Failed","ds2":"Succeeded","ds3":"Succeeded","ds4":"Failed","ds5":"Succeeded","ds6":"Failed","ds7":"Failed","ds8":"Succeeded","ds9":"Succeeded","dsa":"Succeeded","dsb":"Failed"}
+          rows=[{"runId":k,"status":v} for k,v in expected.items()]
+          def check(r,t):w.prior_history(SimpleNamespace(REPO="studio-ltx-runtime",az=lambda args:r if "list-runs" in args else t),"fixture-sub",w.TAG)
+          check(rows,[])
+          for r,t in [(rows+[{"runId":"dsc","status":"Queued"}],[]),(rows,[w.TAG]),(rows,["p6-requests-2342-fd5ca5f-v1"]),(rows[:-1],[])]:
+              try:check(r,t)
+              except SystemExit:pass
+              else:raise AssertionError("replay guard")
+          print("PASS exact offline build context, BuildKit task, conditional push, 29 imports and replay guards; no Azure or build")
+          PY
