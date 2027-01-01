@@ -41,7 +41,7 @@ def wheels(root):
         reqs=active(meta.get_all("Requires-Dist",[]))
         if name=="requests":read_wheel(p)
         else:need(not reqs,"unexpected mandatory supporting dependency")
-        out[name]=[version,[str(r) for r in reqs]]
+        out[name]=[version,sorted(str(r) for r in reqs)]
     print("PASS three pinned public wheels and complete mandatory wheel dependency declarations",flush=True)
     return out
 def inventory(distributions=md.distributions):
