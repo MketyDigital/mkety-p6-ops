@@ -19,7 +19,7 @@ def state():
     need(b.ph(cc)==CPU_MAIN and len(ins)==1 and b.ph(ins[0])==CPU_INIT,"accepted CPU seed template")
     need(b.ph(dc)==CANDIDATE and dc.get("image")==REPAIRED and cfg.get("replicaTimeout")==600,"exact eighth GPU template")
     ch=b.history(b.CPU,12,12)
-    need({"mkety-ltx-mount-probe-pzh4v8l","mkety-ltx-mount-probe-mov5fmp"}<=ch,"accepted CPU history")
+    need({"mkety-ltx-mount-probe-pzh4v8l","mkety-ltx-mount-probe-mov4fmp"}<=ch,"accepted CPU history")
     rows=b.arm(b.GPU+"/executions",b.EXAPI)
     ghrows=rows.get("value",[])
     names={x.get("name","").rsplit("/",1)[-1] for x in ghrows}
