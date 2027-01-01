@@ -1,0 +1,109 @@
+name: P6 Step 171 exact interpreter and smoke launcher verification
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/p6-step171-interpreter-check.yml'
+      - 'ops/step171_owner_interpreter.py'
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository_id == '1519147340' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Verify exact build context and exercise actual offline wheel install in disposable pip-free fixture
+        run: |
+          python3 -B - <<'PY'
+          import sys,tempfile,subprocess
+          from pathlib import Path
+          from types import SimpleNamespace
+          sys.path.insert(0,"ops")
+          import step171_owner_interpreter as w
+          with tempfile.TemporaryDirectory() as t:
+              root=Path(t);ctx=w.prepare(root)
+              assert len(list(ctx.iterdir()))==13
+              sys.path.insert(0,str(root))
+              import step166_dependency_bundle as b
+              import step171_repair_smoke as smoke
+              import yaml
+              assert len(smoke.TARGETS)==29
+              add=b.wheels(ctx)
+              assert set(add)=={"requests","charset-normalizer","urllib3"}
+              base={"certifi":["2025.8.3",[]],"idna":["3.10",[]],"fixture":["1",["requests>=2"]]}
+              after,old,new=b.plan(base,add)
+              assert len(old)==1 and not new
+              for bad in [dict(base, idna=["1",[]]),dict(base, requests=["1",[]]),dict(base,fixture=["1",["urllib3<2"]])]:
+                  try:b.plan(bad,add)
+                  except ValueError:pass
+                  else:raise AssertionError("closure guard")
+              task=yaml.safe_load(w.TASK);a,p=task["steps"]
+              assert a["env"]==["DOCKER_BUILDKIT=1"] and a["retries"]==0 and p["when"]==["repair"]
+              assert p["push"]==["$Registry/studio-ltx-runtime:"+w.TAG]
+              assert (ctx/"Dockerfile").read_text().count("RUN --network=none")==2
+              assert w.build_command(ctx,w.TAG,"fixture-sub")[:3]==["az","acr","run"]
+              def run(argv):subprocess.run(argv,check=True,timeout=60)
+              # Fixture-only dependency packages, not uploaded to ACR.
+              fixture=root/"fixture";fixture.mkdir()
+              run([sys.executable,"-m","pip","download","--no-deps","--only-binary=:all:","--index-url","https://pypi.org/simple","--dest",str(fixture),"packaging==25.0","certifi==2025.8.3","idna==3.10"])
+              run([sys.executable,"-m","venv","--without-pip",str(root/"venv")])
+              py=str(root/"venv/bin/python")
+              run([py,"-B","-c","import importlib.util; assert importlib.util.find_spec('pip') is None; assert importlib.util.find_spec('installer') is None; print('PASS fixture has neither pip nor installer')"])
+              import step169_temporary_installer as ti
+              boot=root/"temporary-installer";boot.mkdir();ti.unpack(ctx,boot)
+              import os
+              env=dict(os.environ,PYTHONPATH=str(boot),PYTHONDONTWRITEBYTECODE="1",PYTHONNOUSERSITE="1")
+              subprocess.run([py,"-B","-m","installer","--no-compile-bytecode","--validate-record","all",*map(str,sorted(fixture.glob("*.whl")))],env=env,cwd=boot,check=True,timeout=60)
+              import shutil
+              shutil.rmtree(boot)
+              run([py,"-B",str(ctx/"step166_dependency_bundle.py"),"before",str(ctx)])
+              run([py,"-B",str(ctx/"step169_temporary_installer.py"),str(ctx)])
+              run([py,"-B",str(ctx/"step166_dependency_bundle.py"),"after",str(ctx)])
+              run([py,"-B","-c","import importlib.util; assert importlib.util.find_spec('pip') is None; assert importlib.util.find_spec('installer') is None; print('PASS neither pip nor installer persisted')"])
+              run([py,"-B","-c","import requests, urllib3, charset_normalizer; assert requests.Session(); assert urllib3.PoolManager(); assert charset_normalizer.from_bytes(b'fixture').best() is not None; print('PASS requests and both support imports and basic local API fixture')"])
+              # Exercise exact build smoke orchestration under UID10001. Only
+              # synthetic stand-ins for large runtime libraries; the three
+              # repaired wheels and packaging are real installed packages.
+              import json
+              from step171_verify_launcher import ENV
+              site=Path(subprocess.check_output([py,"-c","import sysconfig; print(sysconfig.get_path('purelib'))"],text=True).strip())
+              for name,symbols in smoke.TARGETS:
+                  if name=="requests":continue
+                  parts=name.split(".")
+                  for i in range(1,len(parts)+1):
+                      dest=site.joinpath(*parts[:i]);dest.mkdir(exist_ok=True)
+                      init=dest/"__init__.py"
+                      if not init.exists():init.write_text("")
+                  with (site.joinpath(*parts)/"__init__.py").open("a") as out:
+                      for sym in symbols:out.write(sym+" = object()\n")
+              root.chmod(0o755);ctx.chmod(0o755)
+              launcher=str(ctx/"step171_verify_launcher.py")
+              target=str(ctx/"step171_repair_smoke.py")
+              receipt=str(root/"interpreter.sha256")
+              assert shutil.which("python",path=ENV["PATH"])!=py
+              run(["sudo",py,"-B",launcher,"record",receipt])
+              invoke=["sudo","setpriv","--reuid=10001","--regid=10001","--clear-groups","env","PATH="+str(root/"venv/bin")+":/usr/local/bin:/usr/bin:/bin","python","-B",launcher,"launch",receipt,target]
+              result=subprocess.run(invoke,check=True,capture_output=True,text=True,timeout=90)
+              assert "PASS clean nonroot interpreter" in result.stdout and "PASS repair smoke 29/29" in result.stdout
+              records=[json.loads(l.split(" ",1)[1]) for l in result.stdout.splitlines() if l.startswith("REPAIR_IMPORT ")]
+              assert len(records)==29 and {x["index"] for x in records}==set(range(29)) and all(x["status"]=="passed" for x in records)
+              print("PASS exact nonroot launcher retained repaired interpreter despite restricted PATH; 29 fixture import subprocess records validated")
+              # Fail closed if recorded interpreter fingerprint is incorrect.
+              bad=root/"bad.sha256";bad.write_text("0"*64+"\n")
+              mismatch=subprocess.run([*invoke[:-2],str(bad),target],capture_output=True,text=True,timeout=15)
+              assert mismatch.returncode!=0 and "BLOCKED interpreter installation and verification Python differ" in mismatch.stderr
+              print("PASS mismatched interpreter receipt rejected before smoke")
+          expected={"ds1":"Failed","ds2":"Succeeded","ds3":"Succeeded","ds4":"Failed","ds5":"Succeeded","ds6":"Failed","ds7":"Failed","ds8":"Succeeded","ds9":"Succeeded","dsa":"Succeeded","dsb":"Failed","dsc":"Failed","dsd":"Failed","dse":"Failed"}
+          rows=[{"runId":k,"status":v} for k,v in expected.items()]
+          def check(r,t):w.prior_history(SimpleNamespace(REPO="studio-ltx-runtime",az=lambda args:r if "list-runs" in args else t),"fixture-sub",w.TAG)
+          check(rows,[])
+          for r,t in [(rows+[{"runId":"dsf","status":"Queued"}],[]),(rows,[w.TAG]),(rows,["p6-requests-2342-fd5ca5f-v2"])]:
+              try:check(r,t)
+              except SystemExit:pass
+              else:raise AssertionError("replay guard")
+          print("PASS pip-free wheel install fixture, full metadata-delta gate, exact BuildKit context and replay guards; no Azure or private image build")
+          PY
