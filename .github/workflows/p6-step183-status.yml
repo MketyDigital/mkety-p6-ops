@@ -1,0 +1,64 @@
+name: P6 Step 183 immediate GPU status (read-only)
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/p6-step183-status.yml']
+permissions: {}
+concurrency:
+  group: p6-183-status-readonly
+  cancel-in-progress: false
+jobs:
+  audit:
+    if: github.repository_id == '1519147340' && github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Authenticate read-only
+        uses: azure/login@a457da9ea143d694b1b9c7c869ebb04ebe844ef5
+        with:
+          client-id: ${{ secrets.P6_AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.P6_AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.P6_AZURE_SUBSCRIPTION_ID }}
+      - name: Confirm exact single execution and quota without waiting
+        env:
+          SUB: ${{ secrets.P6_AZURE_SUBSCRIPTION_ID }}
+          TENANT: ${{ secrets.P6_AZURE_TENANT_ID }}
+          AZURE_CORE_OUTPUT: none
+        run: |
+          PYTHONPATH=ops python3 -B - <<'PY'
+          import os,re,json
+          import step90_gpu as g
+          from step180_gpu import CANDIDATE,REPAIRED
+          from step183_inspector_preview import build_source
+          a=g.cli(["account","show"])
+          g.require(a.get("id")==g.SUB==os.environ["SUB"] and a.get("tenantId")==os.environ["TENANT"],"subscription")
+          d=g.arm_get(g.GPU)
+          g.require(g.payload(g.container(d))==CANDIDATE and g.container(d).get("image")==REPAIRED,"exact deployed candidate")
+          prior={"mkety-ltx-synthetic-a100-v1-"+s for s in ("28of2l7","bbcng8k","qi91p66","775mdnz","26coree","4r91944","ykiyg5q")}
+          h=g.arm_get(g.GPU+"/executions",g.EXAPI)
+          rows=h.get("value",[])
+          g.require(not h.get("nextLink") and len(rows)==8 and prior<{x["name"].rsplit("/",1)[-1] for x in rows},"exact eight histories")
+          new=[x for x in rows if x["name"].rsplit("/",1)[-1] not in prior]
+          old=[x for x in rows if x not in new]
+          g.require(len(new)==1 and sum(g.prop(x).get("status")=="Succeeded" for x in old)==1 and sum(g.prop(x).get("status")=="Failed" for x in old)==6,"prior terminal histories")
+          x=new[0];p=g.prop(x);name=x["name"].rsplit("/",1)[-1];status=p.get("status")
+          g.require(re.fullmatch(r"mkety-ltx-synthetic-a100-v1-[a-z0-9]+",name) and status in ("Running","Processing","Pending","Queued","Succeeded","Failed","Stopped","Canceled","Cancelled","Unknown") and g.payload(g.container(x))==CANDIDATE and g.container(x).get("image")==REPAIRED,"exact eighth execution")
+          print("EXECUTION "+name+" "+status,flush=True)
+          for k in ("startTime","endTime"):
+              v=p.get(k)
+              if isinstance(v,str) and re.fullmatch(r"20[0-9]{2}-[0-9T:.+Z-]{10,40}",v):print("TIME "+k+" "+v,flush=True)
+          q=g.arm_get(g.ENV+"/usages","2025-01-01")
+          rr=[v for v in q.get("value",[]) if "a100" in json.dumps(v.get("name",{})).lower() and "consumption" in json.dumps(v.get("name",{})).lower()]
+          g.require(not q.get("nextLink") and len(rr)==1 and type(rr[0].get("currentValue")) in (int,float),"quota")
+          print("QUOTA A100 "+str(rr[0]["currentValue"])+"; not billing",flush=True)
+          g.hist(g.CPU,12,12)
+          source=build_source()
+          print("PASS v5 independent inspector compiles; payload "+g.payload({"command":["python3","-u","-c"],"args":[source]}),flush=True)
+          print("HOLD read-only status; no start, no output acceptance",flush=True)
+          PY
