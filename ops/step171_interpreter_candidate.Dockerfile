@@ -11,12 +11,12 @@ RUN --network=none set -eu; \
     rm -rf /tmp/p6-requests-repair
 USER 10001:10001
 FROM repair AS verify
-COPY step171_verify_launcher.py step104_import_probe.py step144_marking_probe.py step151_repair_smoke.py /tmp/p6-repair-smoke/
-RUN --network=none python -B /tmp/p6-repair-smoke/step171_verify_launcher.py launch /tmp/p6-repair-python.sha256 /tmp/p6-repair-smoke/step151_repair_smoke.py
+COPY step171_verify_launcher.py step104_import_probe.py step144_marking_probe.py step171_repair_smoke.py /tmp/p6-repair-smoke/
+RUN --network=none python -B /tmp/p6-repair-smoke/step171_verify_launcher.py launch /tmp/p6-repair-python.sha256 /tmp/p6-repair-smoke/step171_repair_smoke.py
 # Final stage inherits only the repaired runtime; the verification files
 # stay in the intermediate stage. Explicit COPY forces verified stage.
 FROM repair AS candidate
-COPY --from=verify /tmp/p6-repair-smoke/step151_repair_smoke.py /tmp/p6-repair-verified.py
+COPY --from=verify /tmp/p6-repair-smoke/step171_repair_smoke.py /tmp/p6-repair-verified.py
 # Do not change entrypoint, runtime model files or original network restrictions.
 # Exact marking import, full dependency baseline and image-config comparison
 # must pass separately before any GPU deployment.
