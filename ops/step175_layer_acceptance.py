@@ -147,7 +147,11 @@ def main():
                     # known import and no arbitrary code or setuid bits.
                     need(0<m.size<=2048 and not m.mode&0o6000 and m.mode&0o111,"console script metadata")
                     content=tar.extractfile(m).read()
-                    need(re.fullmatch(rb"#![^\r\n]{1,512}\n(?:# -\*- coding: utf-8 -\*-\n)?import re\nimport sys\nfrom charset_normalizer\.cli import cli_detect\nif __name__ == ['\"]__main__['\"]:\n    sys\.argv\[0\] = re\.sub\(r['\"]\(-script\\.pyw\?\|\\.exe\)\$['\"], ['\"]['\"], sys\.argv\[0\]\)\n    sys\.exit\(cli_detect\(\)\)\n",content) is not None or re.fullmatch(rb"#![^\r\n]{1,512}\n(?:# -\*- coding: utf-8 -\*-\n)?import sys\nfrom charset_normalizer\.cli import cli_detect\nif __name__ == ['\"]__main__['\"]:\n    sys\.exit\(cli_detect\(\)\)\n",content) is not None,"normalizer script body")
+                    shebang,sep,body=content.partition(b"\n")
+                    need(sep==b"\n" and re.fullmatch(rb"#!/[a-zA-Z0-9_./-]+/python(?:3(?:\.[0-9]+)?)?",shebang) is not None,"normalizer interpreter")
+                    need(posixpath.dirname(shebang[2:].decode()).strip("/")==posixpath.dirname(name),"normalizer interpreter directory")
+                    expected=('# -*- coding: utf-8 -*-\nimport re\nimport sys\nfrom charset_normalizer.cli import cli_detect\nif __name__ == "__main__":\n    sys.argv[0] = re.sub(r"(-script\\.pyw|\\.exe)?$", "", sys.argv[0])\n    sys.exit(cli_detect())\n').encode()
+                    need(body==expected,"exact PyPA installer1.1.0 launcher template")
                     counts["normalizer-entrypoint"]+=1
                 else:
                     counts["other"]+=1
