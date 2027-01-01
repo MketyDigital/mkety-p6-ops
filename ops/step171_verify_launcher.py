@@ -1,7 +1,7 @@
 """Preserve the installer-selected Python across clean CPU smoke launch."""
 import hashlib,importlib.util,importlib.metadata as md,json,os,sys
 from pathlib import Path
-ENV={"PATH":"/usr/local/bin:/usr/bin:/bin","PYTHONPATH":"/opt/ltx-core:/opt/ltx-pipelines","HOME":"/tmp","CUDA_VISIBLE_DEVICES":"","HF_HUB_OFFLINE":"1","TRANSFORMERS_OFFLINE":"1","PYTHONDONTWRITEBYTECODE":"1","TOKENIZERS_PARALLELISM":"false","OMP_NUM_THREADS":"2","MKL_NUM_THREADS":"2"}
+ENV={"PATH":"/usr/local/bin:/usr/bin:/bin","PYTHONPATH":"/opt/ltx-core:/opt/ltx-pipelines","HOME":"/tmp","CUDA_VISIBLE_DEVICES":"","HF_HUB_OFFLINE":"1","TRANSFORMERS_OFFLINE":"1","PYTHONDONTWRITEBYTECODE":"1","TOKENIZERS_PARALLELISM":"false","OMP_NUM_THREADS":"2","MKL_NUM_THREADS":"2","PYTHONCOERCECLOCALE":"0","PYTHONUTF8":"1"}
 MODULES=("packaging","requests","charset_normalizer","urllib3")
 DISTS=("packaging","requests","charset-normalizer","urllib3")
 def need(ok,msg):
